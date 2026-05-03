@@ -15,6 +15,9 @@
     <arg name="world" default="$(find mavlink_sitl_gazebo)/worlds/empty.world"/>
     <arg name="sdf" default="$(find mavlink_sitl_gazebo)/models/$(arg vehicle)/$(arg vehicle).sdf"/>
     <env name="PX4_SIM_MODEL" value="gazebo-classic_$(arg vehicle)" />
+    <env name="GAZEBO_PLUGIN_PATH" value="$(optenv GAZEBO_PLUGIN_PATH):$(find px4)/build/px4_sitl_default/build_gazebo-classic" />
+    <env name="GAZEBO_MODEL_PATH" value="$(optenv GAZEBO_MODEL_PATH):$(find px4)/Tools/simulation/gazebo-classic/sitl_gazebo-classic/models" />
+    <env name="LD_LIBRARY_PATH" value="$(optenv LD_LIBRARY_PATH):$(find px4)/build/px4_sitl_default/build_gazebo-classic" />
 
     <!-- gazebo configs -->
     <arg name="gui" default="true"/>
