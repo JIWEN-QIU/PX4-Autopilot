@@ -2,7 +2,7 @@
 <launch>
     <arg name="image_topic" default="/front_camera/image_raw"/>
     <arg name="checkpoint" default="$(find px4)/fixed_wing_vm_bundle_20260416/outputs/runway_unet_baseline/all_data/20260416_005032/checkpoints/best.pt"/>
-    <arg name="config" default="$(find px4)/fixed_wing_vm_bundle_20260416/config.json"/>
+    <arg name="config" default=""/>
     <arg name="device" default="cuda"/>
     <arg name="publish_overlay" default="true"/>
     <arg name="publish_mask" default="true"/>

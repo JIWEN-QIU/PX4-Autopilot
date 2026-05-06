@@ -66,6 +66,10 @@ class RunwayClosedLoopMonitor:
             "conv_protect": TopicValue("conv_protect", "bool"),
             "conv_ratio": TopicValue("conv_ratio", "float"),
             "head_prio": TopicValue("head_prio", "bool"),
+            "lat_center_trusted": TopicValue("lat_center_trusted", "bool"),
+            "zero_lat_susp": TopicValue("zero_lat_susp", "bool"),
+            "far_two_side": TopicValue("far_two_side", "bool"),
+            "hold_blk_lat": TopicValue("hold_blk_lat", "bool"),
             "flip_blocked": TopicValue("flip_blocked", "bool"),
             "head_deg": TopicValue("head_deg", "float"),
             "lat_hw": TopicValue("lat_hw", "float"),
@@ -120,6 +124,10 @@ class RunwayClosedLoopMonitor:
         self._sub_bool("/runway_ground_align_controller/convergence_protect_active", "conv_protect")
         self._sub_float("/runway_ground_align_controller/convergence_allowed_heading_ratio", "conv_ratio")
         self._sub_bool("/runway_ground_align_controller/heading_priority_active", "head_prio")
+        self._sub_bool("/runway_vision/lateral_center_trusted", "lat_center_trusted")
+        self._sub_bool("/runway_vision/near_lateral_zero_suspicious", "zero_lat_susp")
+        self._sub_bool("/runway_vision/far_two_side_support", "far_two_side")
+        self._sub_bool("/runway_ground_align_controller/hold_blocked_untrusted_lateral", "hold_blk_lat")
         self._sub_bool("/runway_ground_align_controller/sign_flip_blocked", "flip_blocked")
 
         self._sub_float("/runway_vision/heading_error_deg", "head_deg")
@@ -176,7 +184,7 @@ class RunwayClosedLoopMonitor:
 
     def timer_cb(self, _event: rospy.timer.TimerEvent) -> None:
         groups = [
-            ("state", ["vision_valid", "ctrl_valid", "timed_out", "assist_active", "align_hold", "startup_boost", "startup_armed", "startup_bal", "large_err", "conv_protect", "conv_ratio", "head_prio", "straight_ready", "straight_hold", "straight_lat_ready", "straight_head_ready", "straight_blk_start", "straight_blk_center", "saturated", "rate_limited", "center_hold", "flip_blocked"]),
+            ("state", ["vision_valid", "ctrl_valid", "timed_out", "assist_active", "align_hold", "startup_boost", "startup_armed", "startup_bal", "large_err", "conv_protect", "conv_ratio", "head_prio", "lat_center_trusted", "zero_lat_susp", "far_two_side", "hold_blk_lat", "straight_ready", "straight_hold", "straight_lat_ready", "straight_head_ready", "straight_blk_start", "straight_blk_center", "saturated", "rate_limited", "center_hold", "flip_blocked"]),
             ("vision", ["head_deg", "lat_hw", "conf", "geom_src", "lat_src", "infer_ms", "img_age_ms", "pipe_ms"]),
             ("ctrl", ["center_scale", "h_gain", "l_gain", "lat_i_term", "lat_i_state", "head_used", "lat_used", "lat_ctrl", "head_term_raw", "head_term", "lat_term", "raw", "scaled", "limited", "filtered", "cmd", "straight_hdg_cmd"]),
             ("assist", ["steer_used", "yaw_deg_s", "speed_mps", "speed_scale", "boost_scale"]),

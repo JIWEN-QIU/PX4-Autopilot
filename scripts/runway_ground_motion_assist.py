@@ -10,6 +10,7 @@ from gazebo_msgs.srv import GetModelState, SetModelState
 from geometry_msgs.msg import Quaternion
 from mavros_msgs.msg import ManualControl, State
 from std_msgs.msg import Bool, Float32
+from std_srvs.srv import Trigger, TriggerResponse
 
 
 def yaw_from_quaternion(q: Quaternion) -> float:
@@ -106,6 +107,7 @@ class RunwayGroundMotionAssist:
         self.startup_boost_armed_pub = rospy.Publisher("~startup_boost_armed", Bool, queue_size=1)
         self.startup_boost_scale_pub = rospy.Publisher("~startup_boost_scale", Float32, queue_size=1)
 
+        self.reset_srv = rospy.Service("~reset_state", Trigger, self.reset_state_srv)
         self.timer = rospy.Timer(rospy.Duration(1.0 / max(self.rate_hz, 1e-3)), self.timer_cb)
         rospy.loginfo(
             "runway_ground_motion_assist running: model=%s max_speed=%.2f max_yaw_rate=%.1f deg/s",
@@ -132,6 +134,31 @@ class RunwayGroundMotionAssist:
 
     def lateral_cb(self, msg: Float32) -> None:
         self.lateral_error = None if math.isnan(msg.data) else float(msg.data)
+
+    def reset_state_srv(self, _req: Trigger.Request) -> TriggerResponse:
+        self.reset_state()
+        return TriggerResponse(success=True, message="runway_ground_motion_assist state reset")
+
+    def reset_state(self) -> None:
+        self.last_steer = 0.0
+        self.last_steer_time = None
+        self.manual_z = 0.0
+        self.last_manual_time = None
+        self.last_update_time = None
+        self.fixed_z = None
+        self.align_hold_active = True
+        self.startup_boost_active = False
+        self.startup_boost_armed = True
+        self.active_pub.publish(Bool(False))
+        self.speed_pub.publish(Float32(0.0))
+        self.steer_pub.publish(Float32(0.0))
+        self.yaw_rate_pub.publish(Float32(0.0))
+        self.align_hold_pub.publish(Bool(self.align_hold_active))
+        self.speed_scale_pub.publish(Float32(1.0))
+        self.startup_boost_pub.publish(Bool(False))
+        self.startup_boost_armed_pub.publish(Bool(True))
+        self.startup_boost_scale_pub.publish(Float32(1.0))
+        rospy.loginfo("runway_ground_motion_assist state reset")
 
     def timer_cb(self, _event: rospy.timer.TimerEvent) -> None:
         now = time.time()

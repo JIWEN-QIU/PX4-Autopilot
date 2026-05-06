@@ -6,6 +6,7 @@ import time
 
 import rospy
 from std_msgs.msg import Bool, Float32, String
+from std_srvs.srv import Trigger, TriggerResponse
 
 
 def get_param_with_alias(name: str, legacy_name: str | None, default):
@@ -150,6 +151,12 @@ class RunwayGroundAlignController:
             for source in untrusted_sources.split(",")
             if source.strip()
         }
+        self.require_lateral_center_trusted_for_hold = bool(
+            rospy.get_param("~require_lateral_center_trusted_for_hold", False)
+        )
+        self.suspicious_zero_lateral_heading_scale = float(
+            rospy.get_param("~suspicious_zero_lateral_heading_scale", 1.0)
+        )
         self.vision_timeout_sec = float(rospy.get_param("~vision_timeout_sec", 2.0))
         self.control_rate_hz = float(rospy.get_param("~control_rate_hz", 20.0))
         self.command_topic = rospy.get_param("~command_topic", "~vehicle_steer_cmd")
@@ -159,6 +166,8 @@ class RunwayGroundAlignController:
         self.lateral_error: float | None = None
         self.confidence = 0.0
         self.lateral_source = ""
+        self.lateral_center_trusted = True
+        self.near_lateral_zero_suspicious = False
         self.startup_boost_active = False
         self.last_vision_time: float | None = None
         self.last_cmd = 0.0
@@ -178,6 +187,18 @@ class RunwayGroundAlignController:
         )
         rospy.Subscriber("/runway_vision/confidence", Float32, self.confidence_cb, queue_size=1)
         rospy.Subscriber("/runway_vision/lateral_source", String, self.lateral_source_cb, queue_size=1)
+        rospy.Subscriber(
+            "/runway_vision/lateral_center_trusted",
+            Bool,
+            self.lateral_center_trusted_cb,
+            queue_size=1,
+        )
+        rospy.Subscriber(
+            "/runway_vision/near_lateral_zero_suspicious",
+            Bool,
+            self.near_lateral_zero_suspicious_cb,
+            queue_size=1,
+        )
         rospy.Subscriber(
             "/runway_ground_motion_assist/startup_boost_active",
             Bool,
@@ -205,6 +226,17 @@ class RunwayGroundAlignController:
             queue_size=1,
         )
         self.heading_priority_active_pub = rospy.Publisher("~heading_priority_active", Bool, queue_size=1)
+        self.lateral_center_trusted_pub = rospy.Publisher("~lateral_center_trusted", Bool, queue_size=1)
+        self.near_lateral_zero_suspicious_pub = rospy.Publisher(
+            "~near_lateral_zero_suspicious",
+            Bool,
+            queue_size=1,
+        )
+        self.hold_blocked_untrusted_lateral_pub = rospy.Publisher(
+            "~hold_blocked_untrusted_lateral",
+            Bool,
+            queue_size=1,
+        )
         self.confidence_scale_pub = rospy.Publisher("~confidence_scale", Float32, queue_size=1)
         self.center_hold_active_pub = rospy.Publisher("~center_hold_active", Bool, queue_size=1)
         self.straight_hold_active_pub = rospy.Publisher("~straight_hold_active", Bool, queue_size=1)
@@ -227,6 +259,7 @@ class RunwayGroundAlignController:
         self.rate_limited_pub = rospy.Publisher("~rate_limited", Bool, queue_size=1)
         self.vehicle_cmd_pub = rospy.Publisher(self.command_topic, Float32, queue_size=1)
 
+        self.reset_srv = rospy.Service("~reset_state", Trigger, self.reset_state_srv)
         self.timer = rospy.Timer(rospy.Duration(1.0 / max(self.control_rate_hz, 1e-3)), self.control_timer_cb)
         rospy.loginfo("runway_ground_align_controller running, dry_run=%s", self.dry_run)
 
@@ -249,8 +282,50 @@ class RunwayGroundAlignController:
     def lateral_source_cb(self, msg: String) -> None:
         self.lateral_source = str(msg.data)
 
+    def lateral_center_trusted_cb(self, msg: Bool) -> None:
+        self.lateral_center_trusted = bool(msg.data)
+        self.last_vision_time = time.time()
+
+    def near_lateral_zero_suspicious_cb(self, msg: Bool) -> None:
+        self.near_lateral_zero_suspicious = bool(msg.data)
+        self.last_vision_time = time.time()
+
     def startup_boost_cb(self, msg: Bool) -> None:
         self.startup_boost_active = bool(msg.data)
+
+    def reset_state_srv(self, _req: Trigger.Request) -> TriggerResponse:
+        self.reset_state()
+        return TriggerResponse(success=True, message="runway_ground_align_controller state reset")
+
+    def reset_state(self) -> None:
+        self.last_cmd = 0.0
+        self.center_hold_latched = False
+        self.straight_hold_latched = False
+        self.lateral_integral = 0.0
+        self.last_compute_time = None
+        self.cmd_pub.publish(Float32(0.0))
+        self.vehicle_cmd_pub.publish(Float32(0.0))
+        self.raw_cmd_pub.publish(Float32(0.0))
+        self.scaled_cmd_pub.publish(Float32(0.0))
+        self.limited_cmd_pub.publish(Float32(0.0))
+        self.filtered_cmd_pub.publish(Float32(0.0))
+        self.lateral_integral_state_pub.publish(Float32(0.0))
+        self.lateral_integral_term_pub.publish(Float32(0.0))
+        self.center_hold_active_pub.publish(Bool(False))
+        self.straight_hold_active_pub.publish(Bool(False))
+        self.straight_hold_ready_pub.publish(Bool(False))
+        self.straight_hold_lateral_ready_pub.publish(Bool(False))
+        self.straight_hold_heading_ready_pub.publish(Bool(False))
+        self.straight_hold_blocked_startup_pub.publish(Bool(False))
+        self.straight_hold_blocked_center_pub.publish(Bool(False))
+        self.straight_hold_heading_cmd_pub.publish(Float32(0.0))
+        self.sign_flip_blocked_pub.publish(Bool(False))
+        self.lateral_center_trusted_pub.publish(Bool(True))
+        self.near_lateral_zero_suspicious_pub.publish(Bool(False))
+        self.hold_blocked_untrusted_lateral_pub.publish(Bool(False))
+        self.saturated_pub.publish(Bool(False))
+        self.rate_limited_pub.publish(Bool(False))
+        rospy.loginfo("runway_ground_align_controller state reset")
 
     def control_timer_cb(self, _event: rospy.timer.TimerEvent) -> None:
         cmd = self.compute_command()
@@ -285,6 +360,7 @@ class RunwayGroundAlignController:
         convergence_allowed_heading_ratio = self.convergence_opposing_heading_ratio
         heading_priority_active = False
         sign_flip_blocked = False
+        hold_blocked_untrusted_lateral = False
         timed_out = self._vision_timed_out()
         dt = self._compute_dt()
 
@@ -300,9 +376,13 @@ class RunwayGroundAlignController:
                     -self.max_lateral_error,
                     self.max_lateral_error,
                 )
+                lateral_center_trusted_for_hold = self._lateral_center_trusted_for_hold(
+                    lateral_error_control
+                )
                 center_hold_active = self._update_center_hold(
                     heading_error_used=heading_error_used,
                     lateral_error_control=lateral_error_control,
+                    lateral_center_trusted=lateral_center_trusted_for_hold,
                 )
                 straight_hold_state = self._update_straight_hold(
                     heading_error_used=heading_error_used,
@@ -310,6 +390,7 @@ class RunwayGroundAlignController:
                     lateral_error_control=lateral_error_control,
                     lateral_source=self.lateral_source,
                     center_hold_active=center_hold_active,
+                    lateral_center_trusted=lateral_center_trusted_for_hold,
                 )
                 straight_hold_active = straight_hold_state["active"]
                 straight_hold_ready = straight_hold_state["ready"]
@@ -317,7 +398,8 @@ class RunwayGroundAlignController:
                 straight_hold_heading_ready = straight_hold_state["heading_ready"]
                 straight_hold_blocked_startup = straight_hold_state["blocked_startup"]
                 straight_hold_blocked_center = straight_hold_state["blocked_center"]
-                if center_hold_active:
+                hold_blocked_untrusted_lateral = straight_hold_state["blocked_untrusted_lateral"]
+                if center_hold_active and lateral_center_trusted_for_hold:
                     near_center_scale = self.near_center_command_scale
                 (
                     heading_gain_scale,
@@ -329,6 +411,8 @@ class RunwayGroundAlignController:
                     straight_hold_active=straight_hold_active,
                 )
                 heading_term_raw = self.heading_sign * self.k_heading * heading_gain_scale * heading_error_used
+                if self.near_lateral_zero_suspicious:
+                    heading_term_raw *= max(0.0, self.suspicious_zero_lateral_heading_scale)
                 heading_term = heading_term_raw
                 lateral_term = self.lateral_sign * self.k_lateral * lateral_gain_scale * lateral_error_control
                 (
@@ -370,6 +454,9 @@ class RunwayGroundAlignController:
         self.convergence_protect_active_pub.publish(Bool(convergence_protect_active))
         self.convergence_allowed_heading_ratio_pub.publish(Float32(convergence_allowed_heading_ratio))
         self.heading_priority_active_pub.publish(Bool(heading_priority_active))
+        self.lateral_center_trusted_pub.publish(Bool(self.lateral_center_trusted))
+        self.near_lateral_zero_suspicious_pub.publish(Bool(self.near_lateral_zero_suspicious))
+        self.hold_blocked_untrusted_lateral_pub.publish(Bool(hold_blocked_untrusted_lateral))
         self.heading_term_raw_pub.publish(Float32(heading_term_raw))
         self.heading_term_pub.publish(Float32(heading_term))
         self.lateral_term_pub.publish(Float32(lateral_term))
@@ -408,6 +495,7 @@ class RunwayGroundAlignController:
             self.rate_limited_pub.publish(Bool(False))
             self.sign_flip_blocked_pub.publish(Bool(False))
             self.heading_priority_active_pub.publish(Bool(False))
+            self.hold_blocked_untrusted_lateral_pub.publish(Bool(False))
             return 0.0
 
         if self.heading_error_deg is None or self.lateral_error is None:
@@ -425,6 +513,7 @@ class RunwayGroundAlignController:
             self.rate_limited_pub.publish(Bool(False))
             self.sign_flip_blocked_pub.publish(Bool(False))
             self.heading_priority_active_pub.publish(Bool(False))
+            self.hold_blocked_untrusted_lateral_pub.publish(Bool(False))
             return 0.0
 
         if self.confidence < self.conf_min:
@@ -484,7 +573,7 @@ class RunwayGroundAlignController:
         self.sign_flip_blocked_pub.publish(Bool(sign_flip_blocked))
         rospy.loginfo_throttle(
             1.0,
-            "runway_ground_align_controller: heading=%.3f lateral=%.3f lat_ctrl=%.3f lat_i=%.3f raw=%.3f scale=%.2f center_scale=%.2f h_scale=%.2f l_scale=%.2f scaled=%.3f limited=%.3f filtered=%.3f cmd=%.3f conf=%.2f conf_scale=%.2f center_hold=%s straight_ready=%s straight_hold=%s straight_lat_ready=%s straight_head_ready=%s straight_blk_start=%s straight_blk_center=%s straight_head_cmd=%.3f flip_blocked=%s",
+            "runway_ground_align_controller: heading=%.3f lateral=%.3f lat_ctrl=%.3f lat_i=%.3f raw=%.3f scale=%.2f center_scale=%.2f h_scale=%.2f l_scale=%.2f scaled=%.3f limited=%.3f filtered=%.3f cmd=%.3f conf=%.2f conf_scale=%.2f center_hold=%s straight_ready=%s straight_hold=%s straight_lat_ready=%s straight_head_ready=%s straight_blk_start=%s straight_blk_center=%s lat_center_trusted=%s zero_suspicious=%s hold_blk_lat=%s straight_head_cmd=%.3f flip_blocked=%s",
             heading_term,
             lateral_term,
             lateral_error_control,
@@ -507,6 +596,9 @@ class RunwayGroundAlignController:
             straight_hold_heading_ready,
             straight_hold_blocked_startup,
             straight_hold_blocked_center,
+            self.lateral_center_trusted,
+            self.near_lateral_zero_suspicious,
+            hold_blocked_untrusted_lateral,
             straight_hold_heading_cmd,
             sign_flip_blocked,
         )
@@ -541,14 +633,28 @@ class RunwayGroundAlignController:
         protected_lateral = math.copysign(min(abs(lateral_term), lateral_limit), lateral_term)
         return protected_lateral, True
 
-    def _update_center_hold(self, heading_error_used: float, lateral_error_control: float) -> bool:
+    def _lateral_center_trusted_for_hold(self, lateral_error_control: float) -> bool:
+        if not self.require_lateral_center_trusted_for_hold:
+            return True
+        if abs(lateral_error_control) > max(self.center_hold_lateral_error, self.straight_hold_lateral_error):
+            return True
+        return self.lateral_center_trusted and not self.near_lateral_zero_suspicious
+
+    def _update_center_hold(
+        self,
+        heading_error_used: float,
+        lateral_error_control: float,
+        lateral_center_trusted: bool,
+    ) -> bool:
         inside_hold = (
             abs(heading_error_used) <= self.center_hold_heading_deg
             and abs(lateral_error_control) <= self.center_hold_lateral_error
+            and lateral_center_trusted
         )
         outside_release = (
             abs(heading_error_used) >= self.center_release_heading_deg
             or abs(lateral_error_control) >= self.center_release_lateral_error
+            or not lateral_center_trusted
         )
         if inside_hold:
             self.center_hold_latched = True
@@ -563,18 +669,21 @@ class RunwayGroundAlignController:
         lateral_error_control: float,
         lateral_source: str,
         center_hold_active: bool,
+        lateral_center_trusted: bool,
     ) -> dict[str, bool]:
         lateral_ready = abs(lateral_error_control) <= self.straight_hold_lateral_error
         heading_ready = abs(heading_error_used) <= self.straight_hold_heading_deg
+        lateral_ready_for_hold = lateral_ready and lateral_center_trusted
         if self.straight_hold_lateral_priority:
-            inside_hold = lateral_ready
+            inside_hold = lateral_ready_for_hold
             outside_release = abs(lateral_error_control) >= self.straight_release_lateral_error
         else:
-            inside_hold = heading_ready and lateral_ready
+            inside_hold = heading_ready and lateral_ready_for_hold
             outside_release = (
                 abs(heading_error_used) >= self.straight_release_heading_deg
                 or abs(lateral_error_control) >= self.straight_release_lateral_error
             )
+        outside_release = outside_release or (lateral_ready and not lateral_center_trusted)
 
         startup_allows = (
             (not self.straight_hold_require_startup_boost_inactive)
@@ -592,6 +701,7 @@ class RunwayGroundAlignController:
         )
         blocked_startup = inside_hold and not startup_allows
         blocked_center = inside_hold and startup_allows and not center_allows
+        blocked_untrusted_lateral = lateral_ready and not lateral_center_trusted
         ready = inside_hold and startup_allows and center_allows
 
         if ready:
@@ -606,6 +716,7 @@ class RunwayGroundAlignController:
             "heading_ready": heading_ready,
             "blocked_startup": blocked_startup,
             "blocked_center": blocked_center,
+            "blocked_untrusted_lateral": blocked_untrusted_lateral,
         }
 
     def _startup_near_center_allows_straight_hold(

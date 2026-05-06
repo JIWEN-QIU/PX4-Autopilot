@@ -123,6 +123,27 @@ def _compute_local_heading_error_deg(
     return _compute_heading_error_deg(geometry)
 
 
+def _far_two_side_support(geometry: dict[str, Any], frame_height: int) -> bool:
+    analysis = geometry.get("centerline_analysis") or {}
+    samples = analysis.get("samples") or []
+    if not samples:
+        return False
+
+    y_values = [float(row.get("y", 0.0)) for row in samples]
+    y_min = min(y_values)
+    y_max = max(y_values)
+    far_y_max = y_min + 0.45 * max(y_max - y_min, 1.0)
+    far_rows = [
+        row
+        for row in samples
+        if float(row.get("y", frame_height)) <= far_y_max
+        and bool(row.get("has_left"))
+        and bool(row.get("has_right"))
+    ]
+    reliable_far_rows = [row for row in far_rows if bool(row.get("is_reliable"))]
+    return len(far_rows) >= 3 or len(reliable_far_rows) >= 2
+
+
 def compute_visual_control_interface(
     mask: np.ndarray,
     geometry: dict[str, Any],
@@ -182,6 +203,43 @@ def compute_visual_control_interface(
     if runway_width_px is not None:
         if lateral_error_px is not None:
             lateral_error_runway_half_width = float(lateral_error_px / max(runway_width_px * 0.5, 1.0))
+
+    far_two_side_support = _far_two_side_support(geometry, frame_height)
+    abs_heading = None if heading_error_deg is None else abs(float(heading_error_deg))
+    abs_lateral = (
+        None
+        if lateral_error_runway_half_width is None
+        else abs(float(lateral_error_runway_half_width))
+    )
+    near_zero_lateral = abs_lateral is not None and abs_lateral <= 0.035
+    large_heading_for_zero_lat = abs_heading is not None and abs_heading >= 6.0
+    zero_sensitive_sources = {
+        "observed_near_span",
+        "observed_full_span",
+        "trend_extrapolated_border_clipped",
+        "trend_extrapolated_single_side",
+        "trend_extrapolated_narrow_span",
+        "image_center_fallback",
+    }
+    near_lateral_zero_suspicious = bool(
+        near_zero_lateral
+        and large_heading_for_zero_lat
+        and lateral_source in zero_sensitive_sources
+        and not far_two_side_support
+    )
+    lateral_center_trusted = bool(
+        not near_lateral_zero_suspicious
+        and lateral_source != "image_center_fallback"
+        and (
+            far_two_side_support
+            or lateral_source
+            not in {
+                "trend_extrapolated_border_clipped",
+                "trend_extrapolated_single_side",
+                "trend_extrapolated_narrow_span",
+            }
+        )
+    )
 
     support_points = int(trusted_trend.get("support_points", 0) or 0)
     reliable_support_points = int(trusted_trend.get("reliable_support_points", 0) or 0)
@@ -251,6 +309,9 @@ def compute_visual_control_interface(
         "gate_bottom_extent": gate_bottom_extent,
         "geometry_source": trusted_trend.get("source"),
         "lateral_source": lateral_source,
+        "lateral_center_trusted": lateral_center_trusted,
+        "near_lateral_zero_suspicious": near_lateral_zero_suspicious,
+        "far_two_side_support": far_two_side_support,
         "single_side": trusted_trend.get("single_side"),
         "confidence": float(confidence),
     }

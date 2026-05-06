@@ -713,11 +713,8 @@ def estimate_trusted_centerline_trend(
         fit_ys.append(float(row["y"]))
         fit_weights.append(0.28)
 
-    if auxiliary_points:
-        ys = np.array(fit_ys, dtype=np.float64)
-        xs = np.array(fit_xs, dtype=np.float64)
-        weights = np.array(fit_weights, dtype=np.float64)
-        slope, intercept = np.polyfit(ys, xs, deg=1, w=weights)
+    # Auxiliary near-field rows are useful diagnostics, but they should not pull
+    # the trend once far/observed reliable rows have established the centerline.
 
     height, width = image_shape
     start_y = float(ys.min())
@@ -1057,6 +1054,33 @@ def has_sufficient_two_side_boundary_support(
     return len(two_side_rows) >= min_rows or len(reliable_two_side_rows) >= max(2, min_rows - 1)
 
 
+def has_sufficient_far_two_side_boundary_support(
+    analysis: dict[str, Any],
+    min_rows: int = 2,
+    far_region_ratio: float = 0.45,
+    max_span_ratio: float = 0.92,
+) -> bool:
+    rows = [row for row in analysis.get("samples", []) if row.get("span_width", 0) > 0]
+    if not rows:
+        return False
+
+    ys = np.array([float(row["y"]) for row in rows], dtype=np.float64)
+    y_min = float(ys.min())
+    y_max = float(ys.max())
+    far_y_max = y_min + max(0.0, min(1.0, far_region_ratio)) * max(y_max - y_min, 1.0)
+    far_rows = [row for row in rows if float(row["y"]) <= far_y_max]
+    two_side_far_rows = [
+        row
+        for row in far_rows
+        if not bool(row.get("touches_left"))
+        and not bool(row.get("touches_right"))
+        and float(row.get("span_ratio", 1.0)) <= max_span_ratio
+        and float(row.get("fill_ratio", 0.0)) >= 0.90
+    ]
+    reliable_two_side_far_rows = [row for row in two_side_far_rows if row.get("is_reliable")]
+    return len(two_side_far_rows) >= min_rows or len(reliable_two_side_far_rows) >= max(1, min_rows - 1)
+
+
 def estimate_principal_direction(mask: np.ndarray) -> dict[str, Any]:
     coords = np.argwhere(mask > 0)
     if coords.shape[0] < 2:
@@ -1088,7 +1112,9 @@ def extract_mask_geometry(mask: np.ndarray) -> dict[str, Any]:
     single_side_trend = estimate_single_side_boundary_centerline_trend(centerline_analysis, component.shape)
     wide_single_side_trend = estimate_wide_single_side_centerline_trend(centerline_analysis, component.shape)
     has_two_side_support = has_sufficient_two_side_boundary_support(centerline_analysis)
-    if single_side_trend.get("available", False):
+    has_far_two_side_support = has_sufficient_far_two_side_boundary_support(centerline_analysis)
+    preserve_two_side_trend = bool(trusted_trend.get("available", False)) and has_far_two_side_support
+    if single_side_trend.get("available", False) and not preserve_two_side_trend:
         trusted_trend = single_side_trend
     elif wide_single_side_trend.get("available", False) and not has_two_side_support:
         trusted_trend = wide_single_side_trend

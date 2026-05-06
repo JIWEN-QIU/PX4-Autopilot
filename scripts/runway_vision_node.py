@@ -55,6 +55,13 @@ class RunwayVisionNode:
         self.pipeline_latency_ms_pub = rospy.Publisher("~pipeline_latency_ms", Float32, queue_size=1)
         self.geometry_source_pub = rospy.Publisher("~geometry_source", String, queue_size=1)
         self.lateral_source_pub = rospy.Publisher("~lateral_source", String, queue_size=1)
+        self.lateral_center_trusted_pub = rospy.Publisher("~lateral_center_trusted", Bool, queue_size=1)
+        self.near_lateral_zero_suspicious_pub = rospy.Publisher(
+            "~near_lateral_zero_suspicious",
+            Bool,
+            queue_size=1,
+        )
+        self.far_two_side_support_pub = rospy.Publisher("~far_two_side_support", Bool, queue_size=1)
 
         self.overlay_pub = None
         self.mask_pub = None
@@ -142,6 +149,11 @@ class RunwayVisionNode:
         self.width_pub.publish(Float32(self._to_float32(control["runway_width_px"])))
         self.geometry_source_pub.publish(String(str(control.get("geometry_source") or "")))
         self.lateral_source_pub.publish(String(str(control.get("lateral_source") or "")))
+        self.lateral_center_trusted_pub.publish(Bool(bool(control.get("lateral_center_trusted", True))))
+        self.near_lateral_zero_suspicious_pub.publish(
+            Bool(bool(control.get("near_lateral_zero_suspicious", False)))
+        )
+        self.far_two_side_support_pub.publish(Bool(bool(control.get("far_two_side_support", False))))
 
     def _publish_debug(self, msg: Image, result: dict[str, object]) -> None:
         timing = result["timing"]
