@@ -365,7 +365,13 @@ void FixedwingAttitudeControl::Run()
 		float groundspeed_scale = 1.f;
 		float wheel_u = 0.f;
 
-		if (wheel_controller_enabled) {
+		if (runway_control_recent && runway_control.wheel_steering_neutral) {
+			// The Phase 3 WAIT/ABORT safety path must not inherit a controller
+			// integrator or a cached manual-yaw value from an earlier cycle.
+			_wheel_ctrl.reset_integrator();
+			_steering_wheel_yaw_setpoint = NAN;
+
+		} else if (wheel_controller_enabled) {
 			if (_local_pos_sub.updated()) {
 				vehicle_local_position_s vehicle_local_position;
 
@@ -383,8 +389,12 @@ void FixedwingAttitudeControl::Run()
 
 			}
 
-			// set now yaw setpoint once we're entering the first time
-			if (!PX4_ISFINITE(_steering_wheel_yaw_setpoint)) {
+			// GroundAlignment provides an internal PX4 NED heading target. The legacy
+			// nudge path remains separate and is never used by Phase 3.
+			if (PX4_ISFINITE(runway_control.wheel_steering_heading_rad)) {
+				_steering_wheel_yaw_setpoint = runway_control.wheel_steering_heading_rad;
+
+			} else if (!PX4_ISFINITE(_steering_wheel_yaw_setpoint)) {
 				_steering_wheel_yaw_setpoint = euler_angles.psi();
 			}
 

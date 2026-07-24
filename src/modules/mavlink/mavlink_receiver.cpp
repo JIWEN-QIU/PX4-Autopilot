@@ -269,6 +269,12 @@ MavlinkReceiver::handle_message(mavlink_message_t *msg)
 		handle_message_generator_status(msg);
 		break;
 
+#if defined(MAVLINK_MSG_ID_GROUND_ALIGNMENT_REQUEST)
+	case MAVLINK_MSG_ID_GROUND_ALIGNMENT_REQUEST:
+		handle_message_ground_alignment_request(msg);
+		break;
+#endif
+
 	case MAVLINK_MSG_ID_STATUSTEXT:
 		handle_message_statustext(msg);
 		break;
@@ -2922,6 +2928,45 @@ void MavlinkReceiver::handle_message_generator_status(mavlink_message_t *msg)
 
 	_generator_status_pub.publish(generator_status);
 }
+
+#if defined(MAVLINK_MSG_ID_GROUND_ALIGNMENT_REQUEST)
+void MavlinkReceiver::handle_message_ground_alignment_request(mavlink_message_t *msg)
+{
+	mavlink_ground_alignment_request_t request{};
+	mavlink_msg_ground_alignment_request_decode(msg, &request);
+
+	// This custom request is vehicle-addressed.  Ignore frames for a different
+	// PX4 system/component before they can enter the PX4-owned uORB state
+	// machine. Component zero retains normal MAVLink broadcast semantics.
+	if (request.target_system != mavlink_system.sysid
+	    || (request.target_component != mavlink_system.compid && request.target_component != MAV_COMP_ID_ALL)) {
+		return;
+	}
+
+	ground_alignment_request_s uorb_request{};
+	uorb_request.timestamp = hrt_absolute_time();
+	uorb_request.px4_boot_nonce = request.px4_boot_nonce;
+	uorb_request.sender_session_id = request.sender_session_id;
+	uorb_request.sequence = request.sequence;
+	uorb_request.vehicle_heading_timestamp = request.vehicle_heading_timestamp;
+	uorb_request.target_ground_heading_rad_ned = request.target_ground_heading_rad_ned;
+	uorb_request.relative_ttl_us = request.relative_ttl_us;
+	uorb_request.protocol_version = request.protocol_version;
+	uorb_request.semantic_reference = request.semantic_reference;
+	uorb_request.sign_declaration = request.sign_declaration;
+	uorb_request.lateral_edge_risk = request.lateral_edge_risk;
+	uorb_request.edge_recovery_authorized = request.edge_recovery_authorized != 0;
+	uorb_request.requested_authorization = request.requested_authorization != 0;
+	uorb_request.visual_aligned_candidate = request.visual_aligned_candidate != 0;
+	uorb_request.source_system = msg->sysid;
+	uorb_request.source_component = msg->compid;
+	uorb_request.diagnostic_reason = request.diagnostic_reason;
+
+	// Acceptance, nonce/session registration, replay protection, and TTL expiry
+	// are intentionally PX4-owned state-machine responsibilities (G003).
+	_ground_alignment_request_pub.publish(uorb_request);
+}
+#endif
 
 void MavlinkReceiver::handle_message_statustext(mavlink_message_t *msg)
 {

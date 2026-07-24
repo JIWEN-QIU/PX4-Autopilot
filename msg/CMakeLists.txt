@@ -98,6 +98,8 @@ set(msg_files
 	FixedWingRunwayControl.msg
 	GeneratorStatus.msg
 	GeofenceResult.msg
+	GroundAlignmentRequest.msg
+	GroundAlignmentStatus.msg
 	GeofenceStatus.msg
 	GainCompression.msg
 	GimbalControls.msg

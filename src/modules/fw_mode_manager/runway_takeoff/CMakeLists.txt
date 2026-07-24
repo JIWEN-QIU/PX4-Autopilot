@@ -32,5 +32,6 @@
 ############################################################################
 
 px4_add_library(runway_takeoff
+	GroundAlignment.cpp
 	RunwayTakeoff.cpp
 )

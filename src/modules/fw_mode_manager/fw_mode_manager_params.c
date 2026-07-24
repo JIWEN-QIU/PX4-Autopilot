@@ -636,3 +636,61 @@ PARAM_DEFINE_FLOAT(FW_FLAPS_LND_SCL, 1.0f);
  * @group FW Auto Landing
  */
 PARAM_DEFINE_FLOAT(FW_SPOILERS_LND, 0.f);
+/**
+ * Enable the PX4-owned Phase 3 ground-alignment gate before runway takeoff.
+ *
+ * This local PX4 gate is the authorization authority. It defaults off and is
+ * independent of an external Ground Alignment Request's authorization intent.
+ *
+ * @boolean
+ * @group Runway Takeoff
+ */
+PARAM_DEFINE_INT32(G3_ALIGN_EN, 0);
+
+/**
+ * Maximum direct throttle while the PX4-owned ground-alignment state is active.
+ *
+ * WAIT and all aborted states command zero; native runway throttle starts only
+ * after the state machine reaches THROTTLE_RAMP.
+ *
+ * @unit norm
+ * @min 0.0
+ * @max 0.2
+ * @decimal 2
+ * @increment 0.01
+ * @group Runway Takeoff
+ */
+PARAM_DEFINE_FLOAT(G3_ALIGN_THR, 0.15f);
+
+/**
+ * Phase 3 ground-alignment heading tolerance.
+ *
+ * @unit deg
+ * @min 0.1
+ * @max 30.0
+ * @decimal 1
+ * @group Runway Takeoff
+ */
+PARAM_DEFINE_FLOAT(P3A_TOL, 5.0f);
+
+/**
+ * Phase 3 ground-alignment dwell time inside tolerance.
+ *
+ * @unit s
+ * @min 0.01
+ * @max 10.0
+ * @decimal 2
+ * @group Runway Takeoff
+ */
+PARAM_DEFINE_FLOAT(P3A_STB, 0.5f);
+
+/**
+ * Maximum ground speed allowed during Phase 3 alignment.
+ *
+ * @unit m/s
+ * @min 0.0
+ * @max 10.0
+ * @decimal 2
+ * @group Runway Takeoff
+ */
+PARAM_DEFINE_FLOAT(P3A_GSPD, 2.0f);

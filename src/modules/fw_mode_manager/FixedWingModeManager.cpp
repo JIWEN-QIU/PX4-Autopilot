@@ -96,6 +96,7 @@ void
 FixedWingModeManager::parameters_update()
 {
 	updateParams();
+	_phase3_ground_alignment_configured = _phase3_ground_alignment_configured || _param_g3_align_en.get();
 
 	_directional_guidance.setPeriod(_param_npfg_period.get());
 	_directional_guidance.setDamping(_param_npfg_damping.get());
@@ -1090,6 +1091,8 @@ void
 FixedWingModeManager::control_auto_takeoff(const hrt_abstime &now, const float control_interval,
 		const Vector2d &global_position, const Vector2f &ground_speed, const position_setpoint_s &pos_sp_curr)
 {
+	// A disarmed takeoff always starts a new cycle. GroundAlignment recreates its
+	// pre-arm Wait state below when the isolated gate is enabled.
 	if (!_control_mode.flag_armed) {
 		reset_takeoff_state();
 	}
@@ -1108,6 +1111,49 @@ FixedWingModeManager::control_auto_takeoff(const hrt_abstime &now, const float c
 				       _param_fw_airspd_min.get();
 
 	if (_runway_takeoff.runwayTakeoffEnabled()) {
+		const bool phase3_takeoff_cycle = _phase3_ground_alignment_configured;
+
+		if (phase3_takeoff_cycle) {
+			const bool alignment_local_conditions = _control_mode.flag_control_auto_enabled && _param_fw_w_en.get()
+							      && _vehicle_status.pre_flight_checks_pass;
+			const float alignment_throttle_raw = _param_g3_align_thr.get();
+			const bool alignment_throttle_valid = PX4_ISFINITE(alignment_throttle_raw)
+								      && alignment_throttle_raw >= 0.f && alignment_throttle_raw <= 0.2f;
+			const float alignment_throttle = alignment_throttle_valid ? alignment_throttle_raw : 0.f;
+			const float stable_time_s = _param_g3_align_stb.get();
+			const hrt_abstime stable_time_us = (PX4_ISFINITE(stable_time_s) && stable_time_s >= 0.01f
+								    && stable_time_s <= 10.f) ?
+							   static_cast<hrt_abstime>(stable_time_s * 1e6f) : 0;
+			_ground_alignment.update(now, _param_g3_align_en.get(), _landed, _control_mode.flag_armed,
+						 alignment_local_conditions && alignment_throttle_valid, ground_speed.norm(), _yaw, _param_g3_align_gspd.get(),
+						 math::radians(_param_g3_align_tol.get()), stable_time_us);
+
+		if (!_ground_alignment.handoffReady()) {
+			// Before the PX4-owned handoff, maintain neutral pitch/throttle and use
+			// only the existing wheel-heading controller path.
+			const fixed_wing_longitudinal_setpoint_s alignment_longitudinal_sp = {
+				.timestamp = now,
+				.altitude = _current_altitude,
+				.height_rate = NAN,
+				.equivalent_airspeed = takeoff_airspeed,
+				.pitch_direct = 0.f,
+				.throttle_direct = _ground_alignment.active() ? alignment_throttle : 0.f
+			};
+			_longitudinal_ctrl_sp_pub.publish(alignment_longitudinal_sp);
+
+			fixed_wing_runway_control_s alignment_runway_control{};
+			alignment_runway_control.timestamp = now;
+			alignment_runway_control.runway_takeoff_state = RunwayTakeoffState::THROTTLE_RAMP;
+			alignment_runway_control.wheel_steering_enabled = _ground_alignment.active();
+			alignment_runway_control.wheel_steering_neutral = !_ground_alignment.active();
+			alignment_runway_control.wheel_steering_nudging_rate = 0.f;
+			alignment_runway_control.wheel_steering_heading_rad = _ground_alignment.active() ?
+							_ground_alignment.targetHeading() : NAN;
+			_fixed_wing_runway_control_pub.publish(alignment_runway_control);
+			return;
+		}
+		}
+
 		if (!_runway_takeoff.isInitialized()) {
 			_runway_takeoff.init(now);
 			_takeoff_init_position = global_position;
@@ -1185,6 +1231,7 @@ FixedWingModeManager::control_auto_takeoff(const hrt_abstime &now, const float c
 		fw_runway_control.runway_takeoff_state = _runway_takeoff.getState();
 		fw_runway_control.wheel_steering_enabled = true;
 		fw_runway_control.wheel_steering_nudging_rate = _param_rwto_nudge.get() ? _sticks.getYaw() : 0.f;
+		fw_runway_control.wheel_steering_heading_rad = NAN;
 
 		_fixed_wing_runway_control_pub.publish(fw_runway_control);
 
@@ -1303,6 +1350,8 @@ void
 FixedWingModeManager::control_auto_takeoff_no_nav(const hrt_abstime &now, const float control_interval,
 		const float current_setpoint_altitude_amsl)
 {
+	// A disarmed takeoff always starts a new cycle. GroundAlignment recreates its
+	// pre-arm Wait state below when the isolated gate is enabled.
 	if (!_control_mode.flag_armed) {
 		reset_takeoff_state();
 	}
@@ -1311,6 +1360,45 @@ FixedWingModeManager::control_auto_takeoff_no_nav(const hrt_abstime &now, const 
 				       _param_fw_airspd_min.get();
 
 	if (_runway_takeoff.runwayTakeoffEnabled()) {
+		const bool phase3_takeoff_cycle = _phase3_ground_alignment_configured;
+
+		if (phase3_takeoff_cycle) {
+			const bool alignment_local_conditions = _control_mode.flag_control_auto_enabled && _param_fw_w_en.get()
+							      && _vehicle_status.pre_flight_checks_pass;
+			const float ground_speed = sqrtf(_local_pos.vx * _local_pos.vx + _local_pos.vy * _local_pos.vy);
+			const float alignment_throttle_raw = _param_g3_align_thr.get();
+			const bool alignment_throttle_valid = PX4_ISFINITE(alignment_throttle_raw)
+								      && alignment_throttle_raw >= 0.f && alignment_throttle_raw <= 0.2f;
+			const float alignment_throttle = alignment_throttle_valid ? alignment_throttle_raw : 0.f;
+			const float stable_time_s = _param_g3_align_stb.get();
+			const hrt_abstime stable_time_us = (PX4_ISFINITE(stable_time_s) && stable_time_s >= 0.01f
+								    && stable_time_s <= 10.f) ?
+							   static_cast<hrt_abstime>(stable_time_s * 1e6f) : 0;
+			_ground_alignment.update(now, _param_g3_align_en.get(), _landed, _control_mode.flag_armed,
+						 alignment_local_conditions && alignment_throttle_valid, ground_speed, _yaw, _param_g3_align_gspd.get(),
+						 math::radians(_param_g3_align_tol.get()), stable_time_us);
+
+		if (!_ground_alignment.handoffReady()) {
+			fixed_wing_longitudinal_setpoint_s alignment_longitudinal_sp{empty_longitudinal_control_setpoint};
+			alignment_longitudinal_sp.timestamp = now;
+			alignment_longitudinal_sp.altitude = _current_altitude;
+			alignment_longitudinal_sp.pitch_direct = 0.f;
+			alignment_longitudinal_sp.throttle_direct = _ground_alignment.active() ? alignment_throttle : 0.f;
+			_longitudinal_ctrl_sp_pub.publish(alignment_longitudinal_sp);
+
+			fixed_wing_runway_control_s alignment_runway_control{};
+			alignment_runway_control.timestamp = now;
+			alignment_runway_control.runway_takeoff_state = RunwayTakeoffState::THROTTLE_RAMP;
+			alignment_runway_control.wheel_steering_enabled = _ground_alignment.active();
+			alignment_runway_control.wheel_steering_neutral = !_ground_alignment.active();
+			alignment_runway_control.wheel_steering_nudging_rate = 0.f;
+			alignment_runway_control.wheel_steering_heading_rad = _ground_alignment.active() ?
+							_ground_alignment.targetHeading() : NAN;
+			_fixed_wing_runway_control_pub.publish(alignment_runway_control);
+			return;
+		}
+		}
+
 		if (!_runway_takeoff.isInitialized()) {
 			_runway_takeoff.init(now);
 			_takeoff_ground_alt = _current_altitude;
@@ -1363,6 +1451,7 @@ FixedWingModeManager::control_auto_takeoff_no_nav(const hrt_abstime &now, const 
 		fw_runway_control.runway_takeoff_state = _runway_takeoff.getState();
 		fw_runway_control.wheel_steering_enabled = true;
 		fw_runway_control.wheel_steering_nudging_rate = _param_rwto_nudge.get() ? _sticks.getYaw() : 0.f;
+		fw_runway_control.wheel_steering_heading_rad = NAN;
 
 		_fixed_wing_runway_control_pub.publish(fw_runway_control);
 
@@ -1613,6 +1702,7 @@ FixedWingModeManager::control_auto_landing_straight(const hrt_abstime &now, cons
 	fw_runway_control.wheel_steering_enabled = true;
 	fw_runway_control.wheel_steering_nudging_rate = _param_fw_lnd_nudge.get() > LandingNudgingOption::kNudgingDisabled ?
 			_sticks.getYaw() : 0.f;
+	fw_runway_control.wheel_steering_heading_rad = NAN;
 
 	_fixed_wing_runway_control_pub.publish(fw_runway_control);
 
@@ -1786,6 +1876,7 @@ FixedWingModeManager::control_auto_landing_circular(const hrt_abstime &now, cons
 	fw_runway_control.wheel_steering_enabled = true;
 	fw_runway_control.wheel_steering_nudging_rate = _param_fw_lnd_nudge.get() > LandingNudgingOption::kNudgingDisabled ?
 			_sticks.getYaw() : 0.f;
+	fw_runway_control.wheel_steering_heading_rad = NAN;
 
 	_fixed_wing_runway_control_pub.publish(fw_runway_control);
 
@@ -2318,6 +2409,7 @@ void
 FixedWingModeManager::reset_takeoff_state()
 {
 	_runway_takeoff.reset();
+	_ground_alignment.reset();
 
 	_launchDetector.reset();
 

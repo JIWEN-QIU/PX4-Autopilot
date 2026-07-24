@@ -99,6 +99,7 @@ if(gazebo_FOUND)
 		plane_cam
 		plane_catapult
 		plane_lidar
+		phase3_steerable_plane
 		px4vision
 		quadtailsitter
 		standard_vtol
@@ -243,6 +244,16 @@ if(gazebo_FOUND)
 			endforeach()
 		endforeach()
 	endforeach()
+
+	# Phase 3 is the sole ROS 1 Gazebo Classic target.  Its wrapper initializes
+	# the ROS API system plugin before model camera plugins without changing the
+	# generic target or the baseline world.
+	add_custom_target(gazebo-classic_phase3_steerable_plane_ros1
+		COMMAND ${PX4_SOURCE_DIR}/Tools/simulation/gazebo-classic/sitl_run_phase3_ros1.sh $<TARGET_FILE:px4> none phase3_steerable_plane none ${PX4_SOURCE_DIR} ${PX4_BINARY_DIR}
+		WORKING_DIRECTORY ${SITL_WORKING_DIR}
+		USES_TERMINAL
+		DEPENDS px4 sitl_gazebo-classic
+	)
 
 	add_custom_target(gazebo-classic DEPENDS gazebo-classic_iris) # alias
 	add_custom_target(gazebo DEPENDS gazebo-classic_iris) # alias

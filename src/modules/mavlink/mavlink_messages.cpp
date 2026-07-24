@@ -76,6 +76,9 @@
 #include "streams/EXTENDED_SYS_STATE.hpp"
 #include "streams/FLIGHT_INFORMATION.hpp"
 #include "streams/GLOBAL_POSITION_SENSOR.hpp"
+#if defined(MAVLINK_MSG_ID_GROUND_ALIGNMENT_STATUS)
+#include "streams/GROUND_ALIGNMENT_STATUS.hpp"
+#endif
 #include "streams/GLOBAL_POSITION_INT.hpp"
 #if defined(MAVLINK_MSG_ID_GNSS_INTEGRITY)
 #include "streams/GNSS_INTEGRITY.hpp"
@@ -520,6 +523,9 @@ static const StreamListItem streams_list[] = {
 #if defined(GLOBAL_POSITION_SENSOR_HPP)
 	create_stream_list_item<MavlinkStreamGlobalPositionSensor>(),
 #endif // GLOBAL_POSITION_SENSOR_HPP
+#if defined(MAVLINK_MSG_ID_GROUND_ALIGNMENT_STATUS)
+	create_stream_list_item<MavlinkStreamGroundAlignmentStatus>(),
+#endif
 };
 
 const char *get_stream_name(const uint16_t msg_id)
