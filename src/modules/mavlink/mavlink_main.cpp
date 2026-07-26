@@ -1529,6 +1529,10 @@ Mavlink::configure_streams_to_default(const char *configure_single_stream)
 		configure_stream_local("MOUNT_ORIENTATION", 10.0f);
 		configure_stream_local("OBSTACLE_DISTANCE", 10.0f);
 		configure_stream_local("ODOMETRY", 30.0f);
+#if defined(MAVLINK_MSG_ID_GROUND_ALIGNMENT_STATUS)
+		// Phase 3 bridge handshake: boot nonce and PX4-NED heading on the existing onboard link.
+		configure_stream_local("GROUND_ALIGNMENT_STATUS", 10.0f);
+#endif
 
 		configure_stream_local("ADSB_VEHICLE", 5.f);
 		configure_stream_local("ATTITUDE_QUATERNION", 50.0f);

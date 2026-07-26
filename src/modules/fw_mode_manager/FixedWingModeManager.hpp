@@ -42,6 +42,7 @@
 
 #include "launchdetection/LaunchDetector.h"
 #include "runway_takeoff/RunwayTakeoff.h"
+#include "runway_takeoff/GroundAlignment.h"
 #include "ControllerConfigurationHandler.hpp"
 
 #include <float.h>
@@ -311,6 +312,11 @@ private:
 
 	// class handling runway takeoff for fixed-wing UAVs with steerable wheels
 	RunwayTakeoff _runway_takeoff;
+	GroundAlignment _ground_alignment;
+	// Latch that this PX4 boot is configured for the isolated Phase 3 path.
+	// It distinguishes the stock G3_ALIGN_EN=0 baseline from a Phase 3 cycle
+	// whose local authorization is later revoked.
+	bool _phase3_ground_alignment_configured{false};
 
 	bool _skipping_takeoff_detection{false};
 
@@ -882,6 +888,12 @@ private:
 		(ParamFloat<px4::params::FW_WING_SPAN>) _param_fw_wing_span,
 		(ParamFloat<px4::params::FW_WING_HEIGHT>) _param_fw_wing_height,
 		(ParamBool<px4::params::RWTO_NUDGE>) _param_rwto_nudge,
+		(ParamBool<px4::params::G3_ALIGN_EN>) _param_g3_align_en,
+		(ParamFloat<px4::params::G3_ALIGN_THR>) _param_g3_align_thr,
+		(ParamFloat<px4::params::P3A_TOL>) _param_g3_align_tol,
+		(ParamFloat<px4::params::P3A_STB>) _param_g3_align_stb,
+		(ParamFloat<px4::params::P3A_GSPD>) _param_g3_align_gspd,
+		(ParamBool<px4::params::FW_W_EN>) _param_fw_w_en,
 		(ParamFloat<px4::params::FW_LND_FL_TIME>) _param_fw_lnd_fl_time,
 		(ParamFloat<px4::params::FW_LND_FL_SINK>) _param_fw_lnd_fl_sink,
 		(ParamFloat<px4::params::FW_LND_TD_TIME>) _param_fw_lnd_td_time,

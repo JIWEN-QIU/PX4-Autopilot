@@ -61,6 +61,7 @@ px4_add_romfs_files(
 	1042_gazebo-classic_tiltrotor
 	1043_gazebo-classic_standard_vtol_drop
 	1044_gazebo-classic_plane_lidar
+	22000_gazebo-classic_phase3_steerable_plane
 	1045_gazebo-classic_quadtailsitter
 	1062_flightgear_tf-r1
 	1070_gazebo-classic_boat

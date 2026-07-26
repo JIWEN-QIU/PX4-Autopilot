@@ -1,0 +1,28 @@
+#!/bin/sh
+#
+# @name Gazebo Classic Phase 3 Steerable Plane
+#
+# Isolated from 1030_gazebo-classic_plane. Output 10 is the PX4
+# Landing_Gear_Wheel function and is consumed by the model's front_steer_joint.
+
+. ${R}etc/init.d-posix/airframes/1030_gazebo-classic_plane
+
+PX4_SIM_MODEL=${PX4_SIM_MODEL:=phase3_steerable_plane}
+
+# Landing_Gear_Wheel (function 440) -> Gazebo mavlink_interface input_index 9.
+param set-default PWM_MAIN_FUNC10 440
+# Phase 3 is opt-in only for this isolated airframe; the global PX4 default remains disabled.
+param set-default G3_ALIGN_EN 1
+param set-default P3A_TOL 5.0
+param set-default P3A_STB 0.5
+param set-default P3A_GSPD 2.0
+
+# These must be current startup values, not only inherited defaults: the fixed-wing
+# mode manager caches them before it evaluates the native TAKEOFF setpoint.  Keep
+# the entry strictly PX4-owned and isolated to this Phase 3 airframe.
+param set RWTO_TKOFF 1
+param set FW_W_EN 1
+param set G3_ALIGN_EN 1
+param set P3A_TOL 5.0
+param set P3A_STB 0.5
+param set P3A_GSPD 2.0
