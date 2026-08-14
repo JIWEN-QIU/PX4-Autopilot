@@ -1118,7 +1118,7 @@ FixedWingModeManager::control_auto_takeoff(const hrt_abstime &now, const float c
 							      && _vehicle_status.pre_flight_checks_pass;
 			const float alignment_throttle_raw = _param_g3_align_thr.get();
 			const bool alignment_throttle_valid = PX4_ISFINITE(alignment_throttle_raw)
-								      && alignment_throttle_raw >= 0.f && alignment_throttle_raw <= 0.2f;
+								      && alignment_throttle_raw >= 0.f && alignment_throttle_raw <= 0.3f;
 			const float alignment_throttle = alignment_throttle_valid ? alignment_throttle_raw : 0.f;
 			const float stable_time_s = _param_g3_align_stb.get();
 			const hrt_abstime stable_time_us = (PX4_ISFINITE(stable_time_s) && stable_time_s >= 0.01f
@@ -1155,6 +1155,9 @@ FixedWingModeManager::control_auto_takeoff(const hrt_abstime &now, const float c
 		}
 
 		if (!_runway_takeoff.isInitialized()) {
+			// The Phase 3 wheel-heading target is cached by the attitude controller.
+			// Publish one neutral native-cycle sample so its reset path runs before
+			// stock runway takeoff begins publishing an unspecified wheel heading.
 			_runway_takeoff.init(now);
 			_takeoff_init_position = global_position;
 			_takeoff_ground_alt = _current_altitude;
@@ -1170,6 +1173,7 @@ FixedWingModeManager::control_auto_takeoff(const hrt_abstime &now, const float c
 
 		_runway_takeoff.update(now, takeoff_airspeed, _airspeed_eas, _current_altitude - _takeoff_ground_alt,
 				       clearance_altitude_amsl - _takeoff_ground_alt);
+		const RunwayTakeoffState post_update_runway_takeoff_state = _runway_takeoff.getState();
 
 		const Vector2f start_pos_local = _global_local_proj_ref.project(_takeoff_init_position(0), _takeoff_init_position(1));
 		const Vector2f takeoff_waypoint_local = _global_local_proj_ref.project(pos_sp_curr.lat, pos_sp_curr.lon);
@@ -1185,6 +1189,29 @@ FixedWingModeManager::control_auto_takeoff(const hrt_abstime &now, const float c
 				takeoff_bearing = atan2f(takeoff_bearing_vector(1), takeoff_bearing_vector(0));
 			}
 		}
+
+		const GroundAlignment::CompletedHandoff &completed_handoff = _ground_alignment.completedHandoff();
+		const bool use_completed_handoff_bearing = completed_handoff.valid
+				&& post_update_runway_takeoff_state <= RunwayTakeoffState::CLIMBOUT;
+
+		if (use_completed_handoff_bearing) {
+			takeoff_bearing = completed_handoff.vehicle_heading_rad_ned;
+		}
+
+		phase4_handoff_bearing_status_s handoff_bearing_status{};
+		handoff_bearing_status.timestamp = now;
+		handoff_bearing_status.protocol_version = phase4_handoff_bearing_status_s::PROTOCOL_VERSION;
+		handoff_bearing_status.source = use_completed_handoff_bearing ?
+				phase4_handoff_bearing_status_s::SOURCE_COMPLETED_HANDOFF : phase4_handoff_bearing_status_s::SOURCE_STOCK;
+		handoff_bearing_status.post_update_runway_takeoff_state = post_update_runway_takeoff_state;
+		handoff_bearing_status.selected_bearing_rad_ned = takeoff_bearing;
+		handoff_bearing_status.completed_handoff_valid = completed_handoff.valid;
+		handoff_bearing_status.completed_handoff_timestamp = completed_handoff.timestamp;
+		handoff_bearing_status.px4_boot_nonce = completed_handoff.px4_boot_nonce;
+		handoff_bearing_status.accepted_sender_session_id = completed_handoff.accepted_sender_session_id;
+		handoff_bearing_status.accepted_sequence = completed_handoff.accepted_sequence;
+		handoff_bearing_status.completed_handoff_heading_rad_ned = completed_handoff.vehicle_heading_rad_ned;
+		_phase4_handoff_bearing_status_pub.publish(handoff_bearing_status);
 
 		const DirectionalGuidanceOutput sp = navigateLine(start_pos_local, takeoff_bearing, local_2D_position, ground_speed,
 						     _wind_vel);
@@ -1230,8 +1257,30 @@ FixedWingModeManager::control_auto_takeoff(const hrt_abstime &now, const float c
 		fw_runway_control.timestamp = now;
 		fw_runway_control.runway_takeoff_state = _runway_takeoff.getState();
 		fw_runway_control.wheel_steering_enabled = true;
+		// Keep the physically steered wheel on the completed Phase 3 heading for
+		// every ground-roll state. Navigation already keeps that bearing through
+		// CLIMBOUT, but without this wheel target the aircraft can yaw before
+		// liftoff and the native controller then latches the drifted heading.
+		const bool phase3_handoff_heading_hold = phase3_takeoff_cycle && completed_handoff.valid && _landed;
+		// The steerable wheel is a physical Gazebo joint. Once airborne it must
+		// remain neutral, rather than allowing the stock wheel controller to
+		// latch an airborne yaw and actuate that joint.
+		const bool phase3_handoff_wheel_neutral = phase3_takeoff_cycle && completed_handoff.valid && !_landed;
+		const bool phase3_handoff_heading_release = _phase3_handoff_heading_hold_active && !phase3_handoff_heading_hold;
+
+		if (phase3_handoff_heading_hold) {
+			_phase3_handoff_heading_hold_active = true;
+
+		} else if (phase3_handoff_heading_release) {
+			// Clear the attitude controller's cached wheel-heading target in the
+			// first control cycle for which land detection reports liftoff.
+			_phase3_handoff_heading_hold_active = false;
+		}
+
+		fw_runway_control.wheel_steering_neutral = phase3_handoff_wheel_neutral;
 		fw_runway_control.wheel_steering_nudging_rate = _param_rwto_nudge.get() ? _sticks.getYaw() : 0.f;
-		fw_runway_control.wheel_steering_heading_rad = NAN;
+		fw_runway_control.wheel_steering_heading_rad = phase3_handoff_heading_hold ?
+				completed_handoff.vehicle_heading_rad_ned : NAN;
 
 		_fixed_wing_runway_control_pub.publish(fw_runway_control);
 
@@ -1368,7 +1417,7 @@ FixedWingModeManager::control_auto_takeoff_no_nav(const hrt_abstime &now, const 
 			const float ground_speed = sqrtf(_local_pos.vx * _local_pos.vx + _local_pos.vy * _local_pos.vy);
 			const float alignment_throttle_raw = _param_g3_align_thr.get();
 			const bool alignment_throttle_valid = PX4_ISFINITE(alignment_throttle_raw)
-								      && alignment_throttle_raw >= 0.f && alignment_throttle_raw <= 0.2f;
+								      && alignment_throttle_raw >= 0.f && alignment_throttle_raw <= 0.3f;
 			const float alignment_throttle = alignment_throttle_valid ? alignment_throttle_raw : 0.f;
 			const float stable_time_s = _param_g3_align_stb.get();
 			const hrt_abstime stable_time_us = (PX4_ISFINITE(stable_time_s) && stable_time_s >= 0.01f
@@ -2410,6 +2459,7 @@ FixedWingModeManager::reset_takeoff_state()
 {
 	_runway_takeoff.reset();
 	_ground_alignment.reset();
+	_phase3_handoff_heading_hold_active = false;
 
 	_launchDetector.reset();
 

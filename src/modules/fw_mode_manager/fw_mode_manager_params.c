@@ -655,7 +655,7 @@ PARAM_DEFINE_INT32(G3_ALIGN_EN, 0);
  *
  * @unit norm
  * @min 0.0
- * @max 0.2
+ * @max 0.3
  * @decimal 2
  * @increment 0.01
  * @group Runway Takeoff

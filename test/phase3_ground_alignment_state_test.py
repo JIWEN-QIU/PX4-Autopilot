@@ -12,11 +12,118 @@ ATTITUDE = (ROOT / "src/modules/fw_att_control/FixedwingAttitudeControl.cpp").re
 MAVLINK_MAIN = (ROOT / "src/modules/mavlink/mavlink_main.cpp").read_text()
 MAVLINK_RECEIVER = (ROOT / "src/modules/mavlink/mavlink_receiver.cpp").read_text()
 STATUS = (ROOT / "msg/GroundAlignmentStatus.msg").read_text()
+P4_BEARING_STATUS = (ROOT / "msg/Phase4HandoffBearingStatus.msg").read_text()
 PARAMS = (ROOT / "src/modules/fw_mode_manager/fw_mode_manager_params.c").read_text()
+LOGGED_TOPICS = (ROOT / "src/modules/logger/logged_topics.cpp").read_text()
+GAZEBO_CMAKE = (ROOT / "Tools/simulation/gazebo-classic/sitl_gazebo-classic/CMakeLists.txt").read_text()
+TRACE_PLUGIN = (ROOT / "Tools/simulation/gazebo-classic/sitl_gazebo-classic/src/phase3_execution_trace_plugin.cpp").read_text()
+PHASE3_SDF = (ROOT / "Tools/simulation/gazebo-classic/sitl_gazebo-classic/models/phase3_steerable_plane/phase3_steerable_plane.sdf").read_text()
+PHASE3_SDF_LAST = (ROOT / "Tools/simulation/gazebo-classic/sitl_gazebo-classic/models/phase3_steerable_plane/phase3_steerable_plane.sdf.last_generated").read_text()
 PHASE3_AIRFRAME = (ROOT / "ROMFS/px4fmu_common/init.d-posix/airframes/22000_gazebo-classic_phase3_steerable_plane").read_text()
+MAVLINK_INTERFACE = (ROOT / "Tools/simulation/gazebo-classic/sitl_gazebo-classic/src/mavlink_interface.cpp").read_text()
+MAVLINK_INTERFACE_HEADER = (ROOT / "Tools/simulation/gazebo-classic/sitl_gazebo-classic/include/mavlink_interface.h").read_text()
+GAZEBO_MAVLINK_INTERFACE = (ROOT / "Tools/simulation/gazebo-classic/sitl_gazebo-classic/src/gazebo_mavlink_interface.cpp").read_text()
 
 
 class GroundAlignmentStateTest(unittest.TestCase):
+    def test_phase4_hil_snapshot_is_atomic_and_gazebo_uses_one_snapshot(self):
+        self.assertIn("struct ActuatorSnapshot", MAVLINK_INTERFACE_HEADER)
+        self.assertIn("uint64_t hrt_us", MAVLINK_INTERFACE_HEADER)
+        self.assertIn("uint64_t receive_seq", MAVLINK_INTERFACE_HEADER)
+        self.assertIn("std::array<float, n_out_max> raw_controls", MAVLINK_INTERFACE_HEADER)
+        receive = MAVLINK_INTERFACE[MAVLINK_INTERFACE.index("void MavlinkInterface::handle_actuator_controls"):MAVLINK_INTERFACE.index("void MavlinkInterface::forward_mavlink_message")]
+        self.assertIn("actuator_snapshot_.hrt_us = controls.time_usec", receive)
+        self.assertIn("actuator_snapshot_.receive_seq++", receive)
+        self.assertIn("actuator_snapshot_.armed = armed_", receive)
+        apply = GAZEBO_MAVLINK_INTERFACE[GAZEBO_MAVLINK_INTERFACE.index("void GazeboMavlinkInterface::handle_actuator_controls"):GAZEBO_MAVLINK_INTERFACE.index("void GazeboMavlinkInterface::handle_control")]
+        self.assertIn("GetActuatorSnapshot()", apply)
+        self.assertIn("snapshot.receive_seq == last_applied_receive_seq_", apply)
+        self.assertIn("snapshot.raw_controls", apply)
+        self.assertNotIn("GetArmedState()", apply)
+        self.assertNotIn("GetActuatorControls()", apply)
+        for token in ("publish_phase4_applied_trace", "hrt_us=", "sim_time_usec=", "action=", "target=", "current=", "error=", "applied="):
+            self.assertIn(token, GAZEBO_MAVLINK_INTERFACE)
+
+    def test_phase4_handoff_sources_have_explicit_20ms_logging(self):
+        for token in (
+            'add_topic("ground_alignment_status", 20)',
+            'add_topic("fixed_wing_runway_control", 20)',
+            'add_topic("phase4_handoff_bearing_status", 20)',
+            'add_optional_topic_multi("actuator_outputs_sim", 20, 1)',
+        ):
+            self.assertIn(token, LOGGED_TOPICS)
+
+    def test_phase4_completed_handoff_latch_uses_actual_heading_and_resets(self):
+        self.assertIn("struct CompletedHandoff", (ROOT / "src/modules/fw_mode_manager/runway_takeoff/GroundAlignment.h").read_text())
+        self.assertIn("latchCompletedHandoff(now, vehicle_heading_rad_ned);", SOURCE)
+        self.assertIn("_target_heading_rad_ned = NAN;", SOURCE)
+        latch_start = SOURCE.index("void GroundAlignment::latchCompletedHandoff")
+        latch_body = SOURCE[latch_start:SOURCE.index("void GroundAlignment::abort", latch_start)]
+        self.assertIn("PX4_ISFINITE(vehicle_heading_rad_ned)", latch_body)
+        self.assertIn("_completed_handoff.vehicle_heading_rad_ned = vehicle_heading_rad_ned;", latch_body)
+        self.assertNotIn("_target_heading_rad_ned", latch_body)
+        reset_start = SOURCE.index("void GroundAlignment::reset()")
+        reset_body = SOURCE[reset_start:SOURCE.index("void GroundAlignment::latchCompletedHandoff", reset_start)]
+        self.assertIn("_completed_handoff = CompletedHandoff{};", reset_body)
+
+    def test_phase4_selector_is_post_update_auto_takeoff_only_and_returns_stock_in_flying(self):
+        auto_start = MANAGER.index("FixedWingModeManager::control_auto_takeoff(")
+        auto_body = MANAGER[auto_start:MANAGER.index("\nvoid\n", auto_start)]
+        update = auto_body.index("_runway_takeoff.update")
+        selector = auto_body.index("use_completed_handoff_bearing")
+        self.assertLess(update, selector)
+        self.assertIn("post_update_runway_takeoff_state <= RunwayTakeoffState::CLIMBOUT", auto_body[selector:])
+        self.assertIn("takeoff_bearing = completed_handoff.vehicle_heading_rad_ned;", auto_body[selector:])
+        self.assertIn("navigateLine(start_pos_local, takeoff_bearing", auto_body[selector:])
+        native_runway = auto_body[auto_body.index("fixed_wing_runway_control_s fw_runway_control{};", selector):]
+        self.assertIn("bool phase3_handoff_heading_hold", native_runway)
+        self.assertIn("completed_handoff.valid && _landed", native_runway)
+        self.assertIn("bool phase3_handoff_heading_release", native_runway)
+        self.assertIn("wheel_steering_heading_rad = phase3_handoff_heading_hold", native_runway)
+        no_nav_start = MANAGER.index("FixedWingModeManager::control_auto_takeoff_no_nav(")
+        no_nav_body = MANAGER[no_nav_start:MANAGER.index("\nvoid\n", no_nav_start)]
+        self.assertNotIn("completedHandoff", no_nav_body)
+        self.assertNotIn("phase4_handoff_bearing_status", no_nav_body)
+        self.assertIn("SOURCE_STOCK", P4_BEARING_STATUS)
+        self.assertIn("SOURCE_COMPLETED_HANDOFF", P4_BEARING_STATUS)
+        self.assertIn("PROTOCOL_VERSION = 1", P4_BEARING_STATUS)
+
+    def test_phase4_passive_trace_is_built_and_sdf_is_synchronized(self):
+        self.assertIn("add_library(gazebo_phase3_execution_trace_plugin", GAZEBO_CMAKE)
+        self.assertIn("gazebo_phase3_execution_trace_plugin", GAZEBO_CMAKE)
+        self.assertIn("ConnectWorldUpdateEnd", TRACE_PLUGIN)
+        self.assertIn("Subscribe", TRACE_PLUGIN)
+        for token in (
+            '\\"sim_time_usec\\"', '\\"monotonic_nsec\\"', "CLOCK_MONOTONIC", "std::isfinite", 'stream << "null"',
+            "WriteWheelTrace", "CreateFilter", "OnWheelContacts", "body_1_wrench", "body_2_wrench",
+            "_ground_clearance", "_ground_normal_force_z", "wheel_radius_",
+        ):
+            self.assertIn(token, TRACE_PLUGIN)
+        for forbidden in ("SetForce", "SetPosition", "Publisher", "mavlink", "ros::"):
+            self.assertNotIn(forbidden, TRACE_PLUGIN)
+        plugin = "libgazebo_phase3_execution_trace_plugin.so"
+        self.assertIn(plugin, PHASE3_SDF)
+        self.assertIn(plugin, PHASE3_SDF_LAST)
+        for sdf in (PHASE3_SDF, PHASE3_SDF_LAST):
+            for token in ("frontWheelLink", "leftRearWheelLink", "rightRearWheelLink", "wheelRadius"):
+                self.assertIn(token, sdf)
+
+    def test_front_steer_mapping_preserves_the_verified_phase3_sign(self):
+        for sdf in (PHASE3_SDF, PHASE3_SDF_LAST):
+            front_steer = sdf[sdf.index('<channel name="front_steer">'):sdf.index('</channel>', sdf.index('<channel name="front_steer">'))]
+            self.assertIn('<input_index>9</input_index>', front_steer)
+            self.assertIn('<input_scaling>0.60</input_scaling>', front_steer)
+
+    def test_front_contact_plane_matches_the_measured_rear_contact_depth(self):
+        for sdf in (PHASE3_SDF, PHASE3_SDF_LAST):
+            front_collision = sdf[sdf.index("<collision name='front_wheel_collision'>"):sdf.index('</collision>', sdf.index("<collision name='front_wheel_collision'>"))]
+            self.assertIn('<max_contacts>8</max_contacts>', front_collision)
+            self.assertIn('<min_depth>0.001</min_depth>', front_collision)
+            self.assertEqual(sdf.count('<max_contacts>8</max_contacts>'), 3)
+            self.assertEqual(sdf.count('<min_depth>0.001</min_depth>'), 3)
+            self.assertIn('<pose>-0.30 0.22 -0.135 0 0 0</pose>', sdf)
+            self.assertIn('<pose>-0.30 -0.22 -0.135 0 0 0</pose>', sdf)
+
     def test_request_validation_is_px4_relative_and_replay_protected(self):
         for token in (
             "request.px4_boot_nonce == _boot_nonce",
@@ -64,7 +171,7 @@ class GroundAlignmentStateTest(unittest.TestCase):
         self.assertIn("_vehicle_status.pre_flight_checks_pass", MANAGER)
         self.assertIn("REASON_HEALTH_LOST", SOURCE)
         self.assertIn("alignment_throttle_valid", MANAGER)
-        self.assertIn("alignment_throttle_raw >= 0.f && alignment_throttle_raw <= 0.2f", MANAGER)
+        self.assertIn("alignment_throttle_raw >= 0.f && alignment_throttle_raw <= 0.3f", MANAGER)
         self.assertNotIn("return handoffReady() || _state == State::Disabled", SOURCE)
 
     def test_lifecycle_reset_and_prearm_takeoff_are_safe_and_recoverable(self):
@@ -129,6 +236,20 @@ class GroundAlignmentStateTest(unittest.TestCase):
         self.assertIn("_wheel_ctrl.reset_integrator();", neutral_block)
         self.assertIn("_steering_wheel_yaw_setpoint = NAN;", neutral_block)
 
+    def test_native_handoff_holds_the_completed_heading_until_liftoff_then_keeps_the_wheel_neutral(self):
+        start = MANAGER.index("FixedWingModeManager::control_auto_takeoff(")
+        body = MANAGER[start:MANAGER.index("\nvoid\n", start)]
+        init_start = body.index("if (!_runway_takeoff.isInitialized())")
+        init_block = body[init_start:body.index("_runway_takeoff.update", init_start)]
+        self.assertIn("_runway_takeoff.init(now);", init_block)
+        native_runway = body[body.index("fixed_wing_runway_control_s fw_runway_control{};", init_start):]
+        self.assertIn("const bool phase3_handoff_heading_hold = phase3_takeoff_cycle && completed_handoff.valid && _landed;", native_runway)
+        self.assertIn("const bool phase3_handoff_wheel_neutral = phase3_takeoff_cycle && completed_handoff.valid && !_landed;", native_runway)
+        self.assertIn("const bool phase3_handoff_heading_release = _phase3_handoff_heading_hold_active", native_runway)
+        self.assertIn("fw_runway_control.wheel_steering_neutral = phase3_handoff_wheel_neutral;", native_runway)
+        self.assertIn("completed_handoff.vehicle_heading_rad_ned : NAN;", native_runway)
+        self.assertIn("_phase3_handoff_heading_hold_active = false;", MANAGER)
+
     def test_phase3_configuration_latches_before_runtime_gate_revoke(self):
         update_start = MANAGER.index("FixedWingModeManager::parameters_update()")
         update_body = MANAGER[update_start:MANAGER.index("\nvoid\n", update_start)]
@@ -152,13 +273,17 @@ class GroundAlignmentStateTest(unittest.TestCase):
     def test_alignment_throttle_is_bounded_and_only_the_isolated_airframe_enables_gate(self):
         self.assertIn("PARAM_DEFINE_INT32(G3_ALIGN_EN, 0)", PARAMS)
         self.assertIn("PARAM_DEFINE_FLOAT(G3_ALIGN_THR, 0.15f)", PARAMS)
-        self.assertIn("@max 0.2", PARAMS)
+        self.assertIn("@max 0.3", PARAMS)
         self.assertIn("param set-default G3_ALIGN_EN 1", PHASE3_AIRFRAME)
+        self.assertIn("param set-default G3_ALIGN_THR 0.08", PHASE3_AIRFRAME)
+        self.assertIn("param set G3_ALIGN_THR 0.08", PHASE3_AIRFRAME)
 
     def test_alignment_completion_thresholds_are_parameters_with_isolated_defaults(self):
         for token in ("P3A_TOL", "P3A_STB", "P3A_GSPD"):
             self.assertIn("PARAM_DEFINE_FLOAT(" + token, PARAMS)
             self.assertIn("param set-default " + token, PHASE3_AIRFRAME)
+        self.assertIn("param set-default P3A_TOL 5.0", PHASE3_AIRFRAME)
+        self.assertIn("param set P3A_TOL 5.0", PHASE3_AIRFRAME)
         self.assertIn("alignment_config_valid", SOURCE)
         self.assertIn("alignment_tolerance_rad", SOURCE)
         self.assertIn("stable_time_us", SOURCE)
@@ -213,13 +338,13 @@ class GroundAlignmentStateTest(unittest.TestCase):
         self.assertIn("wheel_steering_nudging_rate = 0.f", alignment_block)
         self.assertNotIn("_sticks.getYaw", alignment_block)
 
-    def test_optional_wheel_heading_is_nan_outside_phase3_alignment(self):
+    def test_optional_wheel_heading_is_nan_outside_phase3_alignment_or_ground_handoff_hold(self):
         self.assertIn("NAN means unspecified", (ROOT / "msg/FixedWingRunwayControl.msg").read_text())
-        landing_blocks = MANAGER.split("fixed_wing_runway_control_s fw_runway_control{};")[3:]
-        self.assertEqual(len(landing_blocks), 2)
-        for block in landing_blocks:
-            publish = block.index("_fixed_wing_runway_control_pub.publish")
-            self.assertIn("fw_runway_control.wheel_steering_heading_rad = NAN;", block[:publish])
+        native_start = MANAGER.index("FixedWingModeManager::control_auto_takeoff(")
+        native_body = MANAGER[native_start:MANAGER.index("\nvoid\n", native_start)]
+        native_runway = native_body[native_body.index("fixed_wing_runway_control_s fw_runway_control{};"):]
+        self.assertIn("phase3_handoff_heading_hold ?", native_runway)
+        self.assertIn("completed_handoff.vehicle_heading_rad_ned : NAN;", native_runway)
 
 
 if __name__ == "__main__":

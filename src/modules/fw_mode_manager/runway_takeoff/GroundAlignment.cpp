@@ -23,6 +23,21 @@ void GroundAlignment::reset()
 	_request_expires_at = 0;
 	_stable_since = 0;
 	_abort_reason = ground_alignment_status_s::REASON_NONE;
+	_completed_handoff = CompletedHandoff{};
+}
+
+void GroundAlignment::latchCompletedHandoff(const hrt_abstime now, const float vehicle_heading_rad_ned)
+{
+	// Capture the PX4-estimated heading at the one-way boundary, never the
+	// bridge target that is intentionally cleared at handoff.
+	if (!_completed_handoff.valid && PX4_ISFINITE(vehicle_heading_rad_ned)) {
+		_completed_handoff.valid = true;
+		_completed_handoff.timestamp = now;
+		_completed_handoff.px4_boot_nonce = _boot_nonce;
+		_completed_handoff.accepted_sender_session_id = _sender_session_id;
+		_completed_handoff.accepted_sequence = _sequence;
+		_completed_handoff.vehicle_heading_rad_ned = vehicle_heading_rad_ned;
+	}
 }
 
 void GroundAlignment::abort(const uint8_t reason)
@@ -248,6 +263,7 @@ void GroundAlignment::update(const hrt_abstime now, const bool local_gate, const
 			}
 
 			if (now - _stable_since >= stable_time_us) {
+				latchCompletedHandoff(now, vehicle_heading_rad_ned);
 				_target_heading_rad_ned = NAN;
 				_state = State::ThrottleRamp;
 				_abort_reason = ground_alignment_status_s::REASON_HANDOFF_COMPLETE;

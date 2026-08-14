@@ -1,0 +1,8 @@
+#!/bin/sh
+# Phase 3 Ground Alignment — enable status streaming on offboard MAVLink link.
+# The companion bridge binds to udp_offboard_port_remote and needs PX4 to
+# periodically send GROUND_ALIGNMENT_STATUS so it can discover the boot nonce
+# and validate its session before issuing steering requests.
+
+# shellcheck disable=SC2154
+mavlink stream -r 10 -s GROUND_ALIGNMENT_STATUS -u $udp_offboard_port_local

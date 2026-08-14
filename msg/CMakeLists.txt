@@ -100,6 +100,7 @@ set(msg_files
 	GeofenceResult.msg
 	GroundAlignmentRequest.msg
 	GroundAlignmentStatus.msg
+	Phase4HandoffBearingStatus.msg
 	GeofenceStatus.msg
 	GainCompression.msg
 	GimbalControls.msg

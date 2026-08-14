@@ -159,7 +159,11 @@ void LoggedTopics::add_default_topics()
 	add_topic("lateral_control_configuration");
 	add_optional_topic("fixed_wing_lateral_guidance_status", 100);
 	add_optional_topic("fixed_wing_lateral_status", 100);
-	add_optional_topic("fixed_wing_runway_control", 100);
+	// P4-0 correlation requires an explicit 20 ms cadence around handoff.
+	add_topic("fixed_wing_runway_control", 20);
+	add_topic("ground_alignment_status", 20);
+	add_topic("phase4_handoff_bearing_status", 20);
+	add_optional_topic_multi("actuator_outputs_sim", 20, 1);
 
 	// multi topics
 	add_optional_topic_multi("actuator_outputs", 100, 3);

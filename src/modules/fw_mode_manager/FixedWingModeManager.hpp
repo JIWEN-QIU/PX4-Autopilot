@@ -71,6 +71,7 @@
 #include <uORB/topics/fixed_wing_lateral_guidance_status.h>
 #include <uORB/topics/fixed_wing_longitudinal_setpoint.h>
 #include <uORB/topics/fixed_wing_runway_control.h>
+#include <uORB/topics/phase4_handoff_bearing_status.h>
 #include <uORB/topics/landing_gear.h>
 #include <uORB/topics/launch_detection_status.h>
 #include <uORB/topics/normalized_unsigned_setpoint.h>
@@ -203,6 +204,7 @@ private:
 	uORB::PublicationData<fixed_wing_longitudinal_setpoint_s> _longitudinal_ctrl_sp_pub{ORB_ID(fixed_wing_longitudinal_setpoint)};
 	uORB::Publication<fixed_wing_lateral_guidance_status_s> _fixed_wing_lateral_guidance_status_pub{ORB_ID(fixed_wing_lateral_guidance_status)};
 	uORB::Publication<fixed_wing_runway_control_s> _fixed_wing_runway_control_pub{ORB_ID(fixed_wing_runway_control)};
+	uORB::Publication<phase4_handoff_bearing_status_s> _phase4_handoff_bearing_status_pub{ORB_ID(phase4_handoff_bearing_status)};
 
 	position_setpoint_triplet_s _pos_sp_triplet{};
 	vehicle_control_mode_s _control_mode{};
@@ -317,6 +319,10 @@ private:
 	// It distinguishes the stock G3_ALIGN_EN=0 baseline from a Phase 3 cycle
 	// whose local authorization is later revoked.
 	bool _phase3_ground_alignment_configured{false};
+	// True after the completed Phase 3 heading is actively held on the ground.
+	// Post-liftoff Phase 3 cycles keep the wheel neutral so the physical steering
+	// joint cannot be actuated in the air.
+	bool _phase3_handoff_heading_hold_active{false};
 
 	bool _skipping_takeoff_detection{false};
 
