@@ -163,6 +163,30 @@ void LoggedTopics::add_default_topics()
 	add_topic("fixed_wing_runway_control", 20);
 	add_topic("ground_alignment_status", 20);
 	add_topic("phase4_handoff_bearing_status", 20);
+	add_topic("phase5_session_record", 20);
+	add_topic("phase5_landing_target", 20);
+	// The rollout arbitration is the only record of who steered the wheel after touchdown and why.
+	// Without it in the log, a rollout that lost its visual lock and cost a reset cycle is
+	// indistinguishable after the fact from one that ran native the whole way.
+	add_topic("phase5_rollout_status", 20);
+	add_topic("phase5_rollout_line_status", 20);
+	// The same argument as the rollout status, for the three records that make its cycles add up to a
+	// flight rather than to a sequence of samples.
+	//
+	// `phase5_landing_evidence_status` is the admission verdict on the vision sample the rollout is
+	// steering on: without it the log holds the wheel's answer and not the question, so a rollout that
+	// ran native because the bridge was refused is indistinguishable from one whose bridge never
+	// spoke. `phase5_landing_fault` carries the landing phase, the requested mitigation and whether it
+	// was acknowledged, which is the only place a Hold or go-around is recorded as an *action* rather
+	// than as a consequence. `phase5_disarm_handshake_ack` is Commander's answer at the ground-release
+	// boundary -- the transaction and arm cycle the release was accepted under, or the refusal and its
+	// reason -- and `phase5_disarm_decision` is what Commander then did about it, including the reason
+	// the vehicle actually disarmed on. Together they are what lets the disarm be reconstructed from
+	// the log instead of inferred from the rollout's own `disarm_ready`, which is a request.
+	add_topic("phase5_landing_evidence_status", 20);
+	add_topic("phase5_landing_fault", 20);
+	add_topic("phase5_disarm_handshake_ack", 20);
+	add_topic("phase5_disarm_decision", 20);
 	add_optional_topic_multi("actuator_outputs_sim", 20, 1);
 
 	// multi topics

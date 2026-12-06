@@ -101,6 +101,16 @@ set(msg_files
 	GroundAlignmentRequest.msg
 	GroundAlignmentStatus.msg
 	Phase4HandoffBearingStatus.msg
+	Phase5LandingEvidence.msg
+	Phase5LandingEvidenceStatus.msg
+	Phase5LandingFault.msg
+	Phase5DisarmDecision.msg
+	Phase5DisarmHandshakeAck.msg
+	Phase5DisarmHandshakeRequest.msg
+	Phase5LandingTarget.msg
+	Phase5RolloutLineStatus.msg
+	Phase5RolloutStatus.msg
+	Phase5SessionRecord.msg
 	GeofenceStatus.msg
 	GainCompression.msg
 	GimbalControls.msg

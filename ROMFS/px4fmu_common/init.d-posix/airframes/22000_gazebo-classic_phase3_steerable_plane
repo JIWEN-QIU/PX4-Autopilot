@@ -13,9 +13,9 @@ PX4_SIM_MODEL=${PX4_SIM_MODEL:=phase3_steerable_plane}
 param set-default PWM_MAIN_FUNC10 440
 # Phase 3 is opt-in only for this isolated airframe; the global PX4 default remains disabled.
 param set-default G3_ALIGN_EN 1
-param set-default G3_ALIGN_THR 0.08
+param set-default G3_ALIGN_THR 0.0835
 param set-default P3A_TOL 5.0
-param set-default P3A_STB 0.05
+param set-default P3A_STB 0.1
 param set-default P3A_GSPD 4.0
 
 # These must be current startup values, not only inherited defaults: the fixed-wing
@@ -25,7 +25,7 @@ param set RWTO_TKOFF 1
 param set FW_W_EN 1
 param set FW_WR_P 0.6
 param set G3_ALIGN_EN 1
-param set G3_ALIGN_THR 0.08
+param set G3_ALIGN_THR 0.0835
 param set P3A_TOL 5.0
-param set P3A_STB 0.05
+param set P3A_STB 0.1
 param set P3A_GSPD 4.0

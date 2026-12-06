@@ -275,6 +275,12 @@ MavlinkReceiver::handle_message(mavlink_message_t *msg)
 		break;
 #endif
 
+#if defined(MAVLINK_MSG_ID_PHASE5_LANDING_EVIDENCE)
+	case MAVLINK_MSG_ID_PHASE5_LANDING_EVIDENCE:
+		handle_message_phase5_landing_evidence(msg);
+		break;
+#endif
+
 	case MAVLINK_MSG_ID_STATUSTEXT:
 		handle_message_statustext(msg);
 		break;
@@ -2965,6 +2971,41 @@ void MavlinkReceiver::handle_message_ground_alignment_request(mavlink_message_t 
 	// Acceptance, nonce/session registration, replay protection, and TTL expiry
 	// are intentionally PX4-owned state-machine responsibilities (G003).
 	_ground_alignment_request_pub.publish(uorb_request);
+}
+#endif
+
+#if defined(MAVLINK_MSG_ID_PHASE5_LANDING_EVIDENCE)
+void MavlinkReceiver::handle_message_phase5_landing_evidence(mavlink_message_t *msg)
+{
+	mavlink_phase5_landing_evidence_t evidence{};
+	mavlink_msg_phase5_landing_evidence_decode(msg, &evidence);
+
+	// Post-landed rollout evidence is vehicle-addressed for the same reason the Phase 3 request is:
+	// it must not enter the PX4-owned admission gate of a vehicle it was not sent to. Component zero
+	// keeps normal MAVLink broadcast semantics.
+	if (evidence.target_system != mavlink_system.sysid
+	    || (evidence.target_component != mavlink_system.compid && evidence.target_component != MAV_COMP_ID_ALL)) {
+		return;
+	}
+
+	phase5_landing_evidence_s uorb_evidence{};
+	uorb_evidence.timestamp = hrt_absolute_time();
+	uorb_evidence.protocol_version = evidence.protocol_version;
+	uorb_evidence.px4_boot_nonce = evidence.px4_boot_nonce;
+	uorb_evidence.flight_session_id = evidence.flight_session_id;
+	uorb_evidence.sender_session_id = evidence.sender_session_id;
+	uorb_evidence.sequence = evidence.sequence;
+	uorb_evidence.vehicle_heading_timestamp = evidence.vehicle_heading_timestamp;
+	uorb_evidence.target_ground_heading_rad_ned = evidence.target_ground_heading_rad_ned;
+	uorb_evidence.relative_ttl_us = evidence.relative_ttl_us;
+	uorb_evidence.source_system = msg->sysid;
+	uorb_evidence.source_component = msg->compid;
+
+	// The receive time above is the only clock this evidence has. Validation -- boot identity,
+	// flight session, sender session, sequence, heading timestamp, heading range and the TTL bounds
+	// -- is PX4-owned and belongs to the admission gate in `fw_mode_manager`, which is the only
+	// place that knows which flight is in front of it. Nothing is decided here.
+	_phase5_landing_evidence_pub.publish(uorb_evidence);
 }
 #endif
 

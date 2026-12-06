@@ -66,3 +66,10 @@ px4_add_module(
 	DEPENDS
 		${POSCONTROL_DEPENDENCIES}
 	)
+
+# The Phase 5 ground release with *both* of its modules running: `commander_main()` on its own task and
+# `fw_mode_manager_main()` on `wq:nav_and_controllers`, over the real topics, so the reply that opens the
+# takeoff roll is the one Commander really publishes rather than one the harness published for it. A
+# functional test because the property is the pair's -- each module's own suite has to fake the other
+# side, and R4's finding is precisely that the two were never scheduled against each other.
+px4_add_functional_gtest(SRC Phase5ReleaseOrderingTest.cpp LINKLIBS modules__fw_mode_manager modules__commander)

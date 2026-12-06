@@ -70,4 +70,11 @@ px4_add_module(
 		motion_planning
 		mission_feasibility_checker
 		rtl_time_estimator
+		runway_takeoff
 	)
+
+# The Phase 5 landing-geometry unit lives in fw_mode_manager's `runway_takeoff` library and is
+# included as <runway_takeoff/...>, the same way fw_mode_manager itself includes it. `runway_takeoff`
+# exports no include directory, so the parent is named here rather than reaching for a relative
+# include with `..` in it.
+target_include_directories(modules__navigator PRIVATE ${PX4_SOURCE_DIR}/src/modules/fw_mode_manager)

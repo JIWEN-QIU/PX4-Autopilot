@@ -71,6 +71,8 @@
 #include <uORB/topics/lateral_control_configuration.h>
 #include <uORB/topics/longitudinal_control_configuration.h>
 #include <uORB/topics/parameter_update.h>
+#include <uORB/topics/phase5_rollout_status.h>
+#include <uORB/topics/phase5_session_record.h>
 #include <uORB/topics/tecs_status.h>
 #include <uORB/topics/vehicle_air_data.h>
 #include <uORB/topics/vehicle_attitude.h>
@@ -119,6 +121,12 @@ private:
 	uORB::SubscriptionData<vehicle_air_data_s> _vehicle_air_data_sub{ORB_ID(vehicle_air_data)};
 	uORB::Subscription _vehicle_attitude_sub{ORB_ID(vehicle_attitude)};
 	uORB::Subscription _vehicle_landed_sub{ORB_ID(vehicle_land_detected)};
+	uORB::SubscriptionData<vehicle_land_detected_s> _phase5_idle_land_sub{ORB_ID(vehicle_land_detected)};
+	uORB::SubscriptionData<phase5_rollout_status_s> _phase5_idle_rollout_sub{ORB_ID(phase5_rollout_status)};
+	uORB::SubscriptionData<phase5_session_record_s> _phase5_idle_session_sub{ORB_ID(phase5_session_record)};
+	bool _phase5_native_zero_request{false};
+	bool phase5NativeLandingIdleAllowed(hrt_abstime now);
+
 	uORB::SubscriptionData<vehicle_status_s> _vehicle_status_sub{ORB_ID(vehicle_status)};
 	uORB::Subscription _fw_lateral_ctrl_sub{ORB_ID(fixed_wing_lateral_setpoint)};
 	uORB::Subscription _fw_longitudinal_ctrl_sub{ORB_ID(fixed_wing_longitudinal_setpoint)};

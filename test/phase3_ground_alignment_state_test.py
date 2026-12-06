@@ -275,8 +275,8 @@ class GroundAlignmentStateTest(unittest.TestCase):
         self.assertIn("PARAM_DEFINE_FLOAT(G3_ALIGN_THR, 0.15f)", PARAMS)
         self.assertIn("@max 0.3", PARAMS)
         self.assertIn("param set-default G3_ALIGN_EN 1", PHASE3_AIRFRAME)
-        self.assertIn("param set-default G3_ALIGN_THR 0.08", PHASE3_AIRFRAME)
-        self.assertIn("param set G3_ALIGN_THR 0.08", PHASE3_AIRFRAME)
+        self.assertIn("param set-default G3_ALIGN_THR 0.0835", PHASE3_AIRFRAME)
+        self.assertIn("param set G3_ALIGN_THR 0.0835", PHASE3_AIRFRAME)
 
     def test_alignment_completion_thresholds_are_parameters_with_isolated_defaults(self):
         for token in ("P3A_TOL", "P3A_STB", "P3A_GSPD"):

@@ -45,3 +45,8 @@ px4_add_module(
 	DEPENDS
 		px4_work_queue
 	)
+
+# The Phase 5 consumer lifecycle, driven through the module's real entry point on the real work queue.
+# Built only under BUILD_TESTING -- the macro is a no-op in a normal firmware configuration, so the
+# module above is unchanged for every board.
+px4_add_functional_gtest(SRC Phase5G005LifecycleTest.cpp LINKLIBS modules__fw_att_control modules__fw_mode_manager)

@@ -48,6 +48,18 @@
 #include "px4_custom_mode.h"
 #include "ModeUtil/control_mode.hpp"
 #include "ModeUtil/conversions.hpp"
+// The Phase 5 landing-disarm deferral predicate. It lives with the publisher of the status it reads,
+// so that the request and the reading of the request are one contract rather than two. The header is
+// free of PX4 headers, so this include carries no build dependency on the library it belongs to.
+#include "../fw_mode_manager/runway_takeoff/Phase5Rollout.h"
+// The Phase 5 ground-release handshake. Commander is the answering side: the request is the only way
+// into an accepted Phase 5 session, and the answer is the only way the mode manager may start a
+// takeoff roll under one. Header-only and host-executable, like the rollout predicate above.
+#include "../fw_mode_manager/runway_takeoff/Phase5DisarmHandshake.h"
+// Commander's own half of that contract: what an accepted session does to the landing auto-disarm,
+// and every way it ends. Executed on the host by `test/phase5_commander_disarm_test.py` rather than
+// only read out of this file.
+#include "Phase5DisarmAcceptance.h"
 #include <lib/modes/ui.hpp>
 #include <lib/modes/standard_modes.hpp>
 
@@ -655,6 +667,10 @@ transition_result_t Commander::arm(arm_disarm_reason_t calling_reason, bool run_
 
 	_vehicle_status.armed_time = hrt_absolute_time();
 	_vehicle_status.arming_state = vehicle_status_s::ARMING_STATE_ARMED;
+	// Assigned after the stamp above rather than given a call of its own: this is the *same* arm
+	// cycle, and the boundary reads it off `vehicle_status` while this side reads it here, so two
+	// calls to the clock would be two different numbers for one fact and the comparison the release
+	// rests on would fail on the ordinary case.
 	_vehicle_status.latest_arming_reason = (uint8_t)calling_reason;
 
 	mavlink_log_info(&_mavlink_log_pub, "Armed by %s\t", arm_disarm_reason_str(calling_reason));
@@ -664,6 +680,29 @@ transition_result_t Commander::arm(arm_disarm_reason_t calling_reason, bool run_
 	if (_param_com_home_en.get() && !_mission_in_progress && !_config_overrides.disable_auto_set_home) {
 		_home_position.setHomePosition();
 	}
+
+	// A new arm cycle. This is Commander's own count and the one fact about the flight that no
+	// publisher can assert, which is what makes it the thing a Phase 5 accepted session is bound to:
+	// a request that arrives after a rearm is a request about a flight that has ended, however fresh
+	// its session identity looks.
+	++_armed_generation;
+	// ... and when it began. The generation says which cycle a request belongs to; this says when,
+	// which is what refuses the one replay the generation cannot see -- a request replayed from the
+	// cycle before, whose identity and whose cached landing geometry both still match the flight in
+	// front of us because a rearm does not change either. It is also the fact the boundary binds a
+	// *held* installation to, and it can only do that because this is the same value it reads for
+	// itself off `vehicle_status.armed_time` above: a second reading of the clock here would make the
+	// two sides disagree about one arm cycle by a few microseconds and hold every takeoff.
+	_phase5_arm_edge_us = _vehicle_status.armed_time;
+
+	// The disarm record belongs to the session that ended, not to the process. A new armed session
+	// starts with nothing performed, or the decision topic would carry the previous flight's disarm
+	// through the next one's rollout and report a stop-verified release that has not happened yet.
+	_phase5_disarm_performed = false;
+	_phase5_disarm_performed_us = 0;
+	_phase5_disarm_reason = 0;
+	_phase5_disarm_transition = phase5_disarm_decision_s::TRANSITION_NONE;
+	_phase5_disarm_pending_transition = phase5_disarm_decision_s::TRANSITION_NATIVE;
 
 	_status_changed = true;
 
@@ -699,8 +738,21 @@ transition_result_t Commander::disarm(arm_disarm_reason_t calling_reason, bool f
 	}
 
 	_vehicle_status.armed_time = 0;
+	// The arm cycle is over, and this side says so in the same terms it published it: with the stamp
+	// that named it. Held alongside `_armed_generation`, which counts cycles and is deliberately kept
+	// across a disarm, so that the next arm is a *new* cycle rather than a renumbered old one.
+	_phase5_arm_edge_us = _vehicle_status.armed_time;
 	_vehicle_status.arming_state = vehicle_status_s::ARMING_STATE_DISARMED;
 	_vehicle_status.latest_disarming_reason = (uint8_t)calling_reason;
+
+	// The disarm is latched here, past every early return above, so this records an arming state that
+	// actually changed. `latest_disarming_reason` on `vehicle_status` cannot serve the same purpose:
+	// the Phase 5 disarm and the stock `COM_DISARM_LAND` path both pass `landing`, so the reason alone
+	// does not say whether the stop criterion was what released the vehicle. The pending transition
+	// carries that, and is cleared here so the next disarm is attributed natively unless something
+	// says otherwise.
+	note_phase5_disarm_performed(calling_reason, hrt_absolute_time());
+	_phase5_disarm_pending_transition = phase5_disarm_decision_s::TRANSITION_NATIVE;
 	_vehicle_status.takeoff_time = 0;
 
 	_have_taken_off_since_arming = false;
@@ -2335,8 +2387,446 @@ void Commander::checkWorkerThread()
 	}
 }
 
+void Commander::publish_phase5_handshake_ack(const uint64_t transaction_id, const uint8_t refusal,
+		const bool accepted,
+		const runwaytakeoff::Phase5DisarmHandshake::Identity &identity,
+		const uint64_t armed_generation, const hrt_abstime now)
+{
+	phase5_disarm_handshake_ack_s ack{};
+	ack.timestamp = now;
+	ack.protocol_version = runwaytakeoff::Phase5DisarmHandshake::kProtocolVersion;
+	ack.transaction_id = transaction_id;
+	ack.px4_boot_nonce = identity.px4_boot_nonce;
+	ack.armed_session_id = identity.armed_session_id;
+	ack.armed_generation = armed_generation;
+	// Which arm cycle this answer was written in, as the boundary can read it for itself. The
+	// generation above says how many cycles this side has seen; this says which one is current, and
+	// it is the same number the boundary reads off `vehicle_status.armed_time`, so it is the only
+	// field on this topic that from the far side is checkable rather than merely assertable. An
+	// acceptance that carries it is an acceptance a boundary can hold a flight against; one that
+	// carried only a count could only be held against itself.
+	ack.armed_since_us = _phase5_arm_edge_us;
+	ack.accepted = accepted;
+	ack.refusal = refusal;
+	_phase5_disarm_handshake_ack_pub.publish(ack);
+}
+
+void Commander::note_phase5_disarm_performed(const arm_disarm_reason_t reason, const hrt_abstime now)
+{
+	_phase5_disarm_performed = true;
+	_phase5_disarm_performed_us = now;
+	_phase5_disarm_reason = static_cast<uint8_t>(reason);
+	_phase5_disarm_transition = _phase5_disarm_pending_transition;
+}
+
+void Commander::publish_phase5_disarm_decision(const px4::Phase5DisarmAcceptance::Verdict &verdict,
+		const hrt_abstime now)
+{
+	using Acceptance = px4::Phase5DisarmAcceptance;
+
+	phase5_disarm_decision_s decision{};
+	decision.timestamp = now;
+	decision.protocol_version = phase5_disarm_decision_s::PROTOCOL_VERSION;
+
+	// The verdict, copied field for field. Nothing is re-derived here: this topic exists to record
+	// what Commander decided, and a publisher that recomputed any of it would be a second policy
+	// that could disagree with the one that acted.
+	decision.state = verdict.state;
+	decision.clear_reason = verdict.clear_reason;
+	decision.accepted = verdict.accepted;
+	decision.suppress_landing_disarm = verdict.suppress_landing_disarm;
+	decision.disarm_authorized = verdict.disarm_authorized;
+	decision.alarm = verdict.alarm;
+	decision.approval_bound = verdict.approval_bound;
+	decision.stop_evidence_valid = verdict.stop_evidence_valid;
+	decision.transaction_refused = verdict.transaction_refused;
+
+	snprintf(decision.state_token, sizeof(decision.state_token), "%s", Acceptance::stateToken(verdict.state));
+	snprintf(decision.clear_reason_token, sizeof(decision.clear_reason_token), "%s",
+		 Acceptance::clearToken(verdict.clear_reason));
+
+	// The binding, from the accepted record rather than from any message. Reported unconditionally
+	// rather than only while a session is live: an operator looking at a vehicle that is still armed
+	// after a rollout asked to stop needs to see which flight the hold belonged to, and that is
+	// exactly the moment the session has just ended.
+	const px4::Phase5DisarmAcceptance::Record &record = _phase5_acceptance;
+	decision.px4_boot_nonce = record.identity.px4_boot_nonce;
+	decision.armed_session_id = record.identity.armed_session_id;
+	decision.transaction_id = record.transaction_id;
+	decision.transaction_attempt = record.transaction_attempt;
+	decision.armed_generation = record.armed_generation;
+	decision.accepted_us = record.accepted_us;
+
+	// What was actually done, from the latch written where the disarm happened.
+	decision.disarm_executed = _phase5_disarm_performed;
+	decision.disarm_timestamp = _phase5_disarm_performed ? _phase5_disarm_performed_us : 0;
+	decision.disarm_reason = _phase5_disarm_reason;
+	decision.disarm_transition = _phase5_disarm_transition;
+	snprintf(decision.disarm_reason_token, sizeof(decision.disarm_reason_token), "%s",
+		 _phase5_disarm_performed ? arm_disarm_reason_str(static_cast<arm_disarm_reason_t>(_phase5_disarm_reason))
+		 : "");
+
+	_phase5_disarm_decision_pub.publish(decision);
+}
+
+px4::Phase5DisarmAcceptance::Verdict Commander::phase5_update_acceptance(const hrt_abstime now)
+{
+	using Handshake = runwaytakeoff::Phase5DisarmHandshake;
+	using Acceptance = px4::Phase5DisarmAcceptance;
+
+	// The request, as this build may read it. `copy()` rather than `update()`: the request is
+	// published at a boundary the mode manager reaches once per takeoff and then re-publishes while
+	// it waits, so a read that finds nothing is a read that found nothing *this cycle* -- and
+	// admission is an edge, not a level, so "nothing this cycle" must not be remembered as a refusal.
+	phase5_disarm_handshake_request_s request_message{};
+	Handshake::RequestView request{};
+	request.received = _phase5_disarm_handshake_request_sub.copy(&request_message);
+	request.timestamp = request_message.timestamp;
+	request.protocol_version = request_message.protocol_version;
+	request.transaction_id = request_message.transaction_id;
+	request.attempt = request_message.attempt;
+	request.identity.px4_boot_nonce = request_message.px4_boot_nonce;
+	request.identity.armed_session_id = request_message.armed_session_id;
+
+	// The geometry, read here rather than believed from the request. A request that vouched for its
+	// own evidence would be evidence of nothing, so the checking is done by the side that installs
+	// the suppression, from the same topic the boundary validated the release against.
+	Handshake::Geometry geometry{};
+	{
+		phase5_landing_target_s target{};
+
+		if (_phase5_landing_target_sub.update(&target)) {
+			_phase5_geometry_valid = target.valid;
+			_phase5_geometry_protocol_version = target.protocol_version;
+			_phase5_geometry_identity.px4_boot_nonce = target.px4_boot_nonce;
+			_phase5_geometry_identity.armed_session_id = target.armed_session_id;
+			// Receipt time, not `target.timestamp`: the age that matters is the age of this side's
+			// knowledge. A publisher-stamped time would keep looking fresh for as long as the
+			// publisher chose, which is the exact case the bound exists to catch.
+			_phase5_geometry_seen_us = now;
+			// ... and the publisher's own stamp beside it, which catches the other case: a verdict
+			// derived before the flight it is being rested on began, handed over as current because
+			// this side only got round to reading it now. Neither bound implies the other, so both
+			// are carried and both are checked.
+			_phase5_geometry_source_us = target.timestamp;
+		}
+
+		geometry.received = _phase5_geometry_seen_us != 0;
+		geometry.valid = _phase5_geometry_valid;
+		geometry.protocol_version = _phase5_geometry_protocol_version;
+		geometry.identity = _phase5_geometry_identity;
+		geometry.source_timestamp = _phase5_geometry_source_us;
+		geometry.timestamp = _phase5_geometry_seen_us;
+	}
+
+	// This flight, as Commander names it. What Commander adds that no publisher can is the
+	// generation, which is its own count of arm cycles.
+	Acceptance::Local local{};
+	local.armed = isArmed();
+	local.armed_generation = _armed_generation;
+	local.have_taken_off = _have_taken_off_since_arming;
+	local.landed = _vehicle_land_detected.landed;
+
+	// The flight this cycle is about, and the one field here that cannot be read off a single source.
+	//
+	// It is *not* taken from the request, and that is the whole of the change here. A request claims a
+	// flight; a binding filled in from the claim it is used to judge is a value compared with itself,
+	// which agrees unconditionally and checks nothing. So the binding is Commander's own: while a
+	// session is held it is the identity of the record Commander admitted, and before one is it is the
+	// flight the landing-geometry publisher named -- a different topic, read by this side, that the
+	// boundary validated the release against independently. A request is then judged *against* it.
+	//
+	// The same rule covers the silent cycle. The boundary asks once per cycle only while it is
+	// waiting; once the release is installed it stops, and it stays stopped through the rollout and
+	// the landing that ends it. Reading an absent request as the empty flight would make Commander see
+	// a changed boot on the first silent cycle -- it would clear the session it had just accepted, and
+	// every status after it would name a flight Commander no longer believed it was in: unaccountable,
+	// alarming, and holding the landing disarm for the rest of the flight. Under this rule a silent
+	// cycle changes nothing at all, because nothing about the binding ever came from the request.
+	if (Acceptance::inSession(_phase5_acceptance.state)) {
+		local.identity = _phase5_acceptance.identity;
+
+	} else if (geometry.received && geometry.valid) {
+		local.identity = geometry.identity;
+	}
+
+	// There is no sourcing of a boot nonce here, and it is the fix rather than a gap.
+	//
+	// The field used to feed a branch that ended a live session when the topic named a boot other than
+	// the session's. That branch cannot be made sound, because the only verdicts that can disagree
+	// about the boot are verdicts about a flight this side never admitted -- the identity the record is
+	// bound to is the boot *and* the armed session id together, and the id alone is a per-process
+	// counter that restarts at one, so a different boot naming the same id is the ordinary case. Ending
+	// a session on such a message would take the landing auto-disarm out of Phase 5's hands on the
+	// strength of a message that is not about this flight; the policy's answer to a message this side
+	// cannot account for is to hold and to alarm.
+	//
+	// The reboot is real and it is handled where it is observable: the acceptance record is a member of
+	// `Commander`, so a restarted process has no session to clear. That is this side's own memory rather
+	// than a claim about it, and it is a stronger proof of a reboot than any message could carry. The
+	// other lifecycle facts -- the arm edge above and the disarm below -- remain Commander's own reads.
+
+	// The admission, decided by the shared predicate rather than re-derived here, so the boundary's
+	// reading of an acceptance and this side's reading of a request are one contract. The flight it
+	// judges against is the binding above, and the arm edge travels with it so a request replayed from
+	// an earlier arm cycle is refused rather than re-installed.
+	const uint8_t refusal = Handshake::admitRequest(request,
+				 {local.armed, local.identity, _armed_generation, _phase5_arm_edge_us}, geometry, now);
+
+	Acceptance::Admission admission{};
+	admission.request_received = request.received;
+	admission.refusal = refusal;
+	admission.transaction_id = request.transaction_id;
+	admission.transaction_attempt = request.attempt;
+
+	// The rollout status, as this cycle sees it. The identity fields travel because a status naming
+	// another flight is the one message that may end the session, and it can only be recognised if it
+	// is read. The stop fields travel for the mirror-image reason: they are what the approval rests on,
+	// and this side re-validates them rather than acting on the publisher's summary of them.
+	phase5_rollout_status_s status_message{};
+	Acceptance::Status status{};
+	status.received = _phase5_rollout_status_sub.copy(&status_message);
+	status.timestamp = status_message.timestamp;
+	status.protocol_version = status_message.protocol_version;
+	status.identity.px4_boot_nonce = status_message.px4_boot_nonce;
+	status.identity.armed_session_id = status_message.armed_session_id;
+	status.session_active = status_message.session_active;
+	status.defer_disarm = status_message.defer_disarm;
+	status.disarm_ready = status_message.disarm_ready;
+	status.stop_evidence_alarm = status_message.stop_evidence_alarm;
+	status.disarm_transaction_id = status_message.disarm_transaction_id;
+	status.disarm_armed_generation = status_message.disarm_armed_generation;
+	status.landed = status_message.landed;
+	status.speed_valid = status_message.speed_valid;
+	status.ground_speed_m_s = status_message.ground_speed_m_s;
+	status.speed_sample_us = status_message.speed_sample_us;
+
+	// The landing session's own record, as this cycle sees it. Only the fields the pre-takeoff
+	// decision is made of travel, and `valid` is deliberately not one of them: it is false in the
+	// `Armed` state the release is installed in, so a reader holding it would end an accepted session
+	// every cycle the aircraft spent waiting on the runway. The state is the lifecycle itself.
+	phase5_session_record_s session_message{};
+	Acceptance::SessionView session{};
+	session.received = _phase5_session_record_sub.copy(&session_message);
+	session.timestamp = session_message.timestamp;
+	session.protocol_version = session_message.protocol_version;
+	session.identity.px4_boot_nonce = session_message.px4_boot_nonce;
+	session.identity.armed_session_id = session_message.armed_session_id;
+	session.state = session_message.state;
+
+	const Acceptance::Verdict verdict = Acceptance::evaluate(_phase5_acceptance, local, admission, status,
+								 session, now);
+
+	// Answer every request, accepted or not, and answer it *after* the decision it reports.
+	//
+	// The order is the point. An acceptance published before `evaluate` states an outcome that has not
+	// happened yet, and there is a cycle where the two disagree: a rearm or a reboot clears the
+	// session in the same call the request arrives on, `evaluate` spends that call reporting the clear
+	// and admits nothing, and an acknowledgement sent first would have already told the boundary the
+	// release was installed. The boundary acts on that -- it is the gate on the takeoff roll -- so the
+	// flight would begin on a release Commander never granted.
+	//
+	// So the answer is computed from the committed record: the release is installed exactly when the
+	// session that survived `evaluate` is this request's own transaction. An admissible request whose
+	// transaction did not commit is answered `REFUSAL_DEFERRED` rather than accepted -- a distinct
+	// value, because it is a distinct fact: the request was fine and this side's record had not moved
+	// yet. The boundary re-asks every cycle it waits, so a deferral costs one cycle and is not a
+	// refusal.
+	if (request.received) {
+		const bool committed = Acceptance::inSession(_phase5_acceptance.state)
+				       && _phase5_acceptance.transaction_id == request.transaction_id
+				       && _phase5_acceptance.identity.matches(request.identity)
+				       && _phase5_acceptance.armed_generation == _armed_generation;
+
+		// A request this side admitted and then refused to bind is not a deferral, and reporting it as
+		// one would say the wrong thing to the only reader that acts on it. A deferral is "your request
+		// is fine and my record has not moved yet", which the boundary answers by re-asking, and it is
+		// true when a clear and a request landed in the same cycle. This is the opposite: the request
+		// was fine and this side's record is *not* going to move to it, because the release it names is
+		// not the one installed. Re-asking would be answered the same way forever, so the refusal is
+		// reported as itself and the boundary's own alarm names it.
+		const uint8_t ack_refusal = verdict.transaction_refused
+					    ? static_cast<uint8_t>(Handshake::REFUSAL_TRANSACTION_ORDER)
+					    : ((refusal == Handshake::REFUSAL_NONE && !committed)
+					       ? static_cast<uint8_t>(Handshake::REFUSAL_DEFERRED)
+					       : refusal);
+
+		// A refusal published is what separates "Commander said no" from "Commander is not running"
+		// -- the same empty topic, and two different problems for the operator holding a takeoff at
+		// the boundary.
+		publish_phase5_handshake_ack(request.transaction_id, ack_refusal,
+					     ack_refusal == Handshake::REFUSAL_NONE,
+					     request.identity, _armed_generation, now);
+	}
+
+	// The operator-facing edges. A state change and a session end are each reported once, with the
+	// reason, so a suppressed or released auto-disarm can be read out of a log without the reader
+	// having to reconstruct which of the paths above was taken.
+	if (verdict.state_changed
+	    && (verdict.state != _phase5_acceptance_last_state
+		|| verdict.clear_reason != _phase5_acceptance_last_clear)) {
+		_phase5_acceptance_last_state = verdict.state;
+		_phase5_acceptance_last_clear = verdict.clear_reason;
+
+		if (verdict.state == Acceptance::STATE_CLEARED) {
+			const int32_t clear_reason = static_cast<int32_t>(verdict.clear_reason);
+			mavlink_log_info(&_mavlink_log_pub, "Phase 5 session ended (%s)\t",
+					 Acceptance::clearToken(verdict.clear_reason));
+			events::send<int32_t>(events::ID("commander_p5_session_cleared"), events::Log::Info,
+					      "Phase 5 landing session ended: {1}", clear_reason);
+
+		} else {
+			mavlink_log_info(&_mavlink_log_pub, "Phase 5 session %s\t",
+					 Acceptance::stateToken(verdict.state));
+		}
+	}
+
+	// Commander's own alarm, on its own authority. It fires for a live session whose rollout cannot
+	// be accounted for -- a status that stopped, one from another protocol, one naming another
+	// flight, one the publisher itself says cannot measure the stop, or one that defers the decision
+	// while the sample it defers it to cannot be read. The last of those is read here rather than
+	// taken from the publisher, for the reason the acceptance policy gives at its own re-read: the
+	// publisher's alarm is a summary of its measurement, and a hold with no readable sample under it
+	// has no way to end whatever the summary says. In that state the landing
+	// auto-disarm is held with no way for it to end, and this alarm is the only thing that tells the
+	// operator so: the mode manager may be the thing that stopped, and a supervision that needed its
+	// subject to be running in order to report its absence would report nothing.
+	if (verdict.alarm && !_phase5_acceptance_alarm_sent) {
+		_phase5_acceptance_alarm_sent = true;
+		mavlink_log_critical(&_mavlink_log_pub, "Phase 5 rollout unaccountable, landing auto-disarm held\t");
+		events::send(events::ID("commander_p5_rollout_unaccountable"), events::Log::Critical,
+			     "Phase 5 rollout cannot be accounted for; landing auto-disarm held");
+
+	} else if (!verdict.alarm) {
+		_phase5_acceptance_alarm_sent = false;
+	}
+
+	return verdict;
+}
+
+bool Commander::phase3_alignment_active(const hrt_abstime now)
+{
+	// Whether a Phase 3 alignment is provably running, for the preflight inaction timer and for
+	// nothing else.
+	//
+	// "Provably running" is four separate facts, and the whole of the difficulty is that none of them
+	// implies any of the others. The status has to come from *this* build's protocol. It has to be
+	// current, which catches a publisher that stopped. It has to carry the identity of the alignment
+	// this flight is in, which catches a status left over from the arm before. And it has to be
+	// *progressing*, which is the one a continuously re-published frame cannot fake -- see below. An
+	// alignment that has been refused, that has stalled, that has exited, or whose publisher has gone
+	// quiet is not active, and the ordinary timer runs down from the last cycle it was.
+	//
+	// This is not a Phase 5 suppression and it is not a global disable. It extends nothing: what it
+	// does is restart the ordinary preflight window from the last cycle the evidence was valid, which
+	// is bounded by the same parameter it always was.
+	ground_alignment_status_s status{};
+
+	if (!_ground_alignment_status_sub.copy(&status)) {
+		return false;
+	}
+
+	// A build whose meaning for these fields changed must not have them read under the old meaning.
+	// The alignment type carries its own version for exactly this, and it is checked here for the same
+	// reason the Phase 5 statuses are: what is being proved is that a *known* state machine is
+	// running, and an unknown one that happens to use the number 2 for ACTIVE proves nothing.
+	if (status.protocol_version != ground_alignment_status_s::PROTOCOL_VERSION) {
+		return false;
+	}
+
+	if (status.state != ground_alignment_status_s::STATE_ACTIVE) {
+		return false;
+	}
+
+	// Bound to one armed life of the vehicle. A status left over from the previous arm -- or from
+	// another boot -- cannot hold this one's timer open, which is what stops the proof from outliving
+	// the alignment it is about. The proof latches the identity of the first alignment it accepts and
+	// refuses any other, so "the alignment moved" is a change of proof rather than a continuation of
+	// one.
+	//
+	// The arm generation is checked first and it *resets* the latch rather than refusing against it.
+	// The two directions are not symmetric and both matter: an old alignment must not hold a new
+	// flight's timer, and a legitimate new alignment must not be refused because the flight before it
+	// left a latch behind -- which is what a latch that only ever refuses does, for the rest of the
+	// vehicle's life. Disarm needs no separate hook: the proof is consulted only while armed and only
+	// before takeoff, and the next arm moves the generation.
+	if (_phase3_alignment_ever_active && _phase3_alignment_generation != _armed_generation) {
+		_phase3_alignment_ever_active = false;
+		_phase3_alignment_boot_nonce = 0;
+		_phase3_alignment_session = 0;
+		_phase3_alignment_sequence = 0;
+		_phase3_alignment_sequence_us = 0;
+	}
+
+	// An alignment that has not yet accepted a request carries no session id, and without one there
+	// is nothing to bind to: it is not yet provable and does not hold the timer.
+	if (status.px4_boot_nonce == 0 || status.accepted_sender_session_id == 0) {
+		return false;
+	}
+
+	if (_phase3_alignment_ever_active
+	    && (status.px4_boot_nonce != _phase3_alignment_boot_nonce
+		|| status.accepted_sender_session_id != _phase3_alignment_session)) {
+		return false;
+	}
+
+	if (status.timestamp == 0 || now < status.timestamp || now - status.timestamp > kPhase3ActivityMaxAgeUs) {
+		return false;
+	}
+
+	// Progress, and the only one of the four a publisher cannot manufacture by repeating itself.
+	//
+	// `accepted_sequence` is the alignment's own count of accepted requests, and it can only advance
+	// when the alignment genuinely takes a new one. A live alignment necessarily takes one regularly:
+	// it expires the request it holds after at most `kMaxTtlUs` and leaves ACTIVE when it does, and a
+	// re-request that does not advance the sequence is aborted as invalid rather than accepted. So an
+	// ACTIVE status whose sequence has not moved for longer than that is not a slow alignment, it is a
+	// frame being republished -- by a wedged publisher, or by one whose bridge has stopped asking --
+	// and republishing a frame is precisely what would otherwise refresh the inactivity timer forever
+	// without the vehicle doing anything at all.
+	//
+	// The watermark is the alignment's own evidence, which is why nothing else bounds this: there is
+	// no total cap on how long a provably progressing alignment may hold the window, because a
+	// legitimate alignment may take as long as it takes. No progress, no proof.
+	if (status.accepted_sequence == 0) {
+		return false;
+	}
+
+	if (status.accepted_sequence != _phase3_alignment_sequence) {
+		_phase3_alignment_sequence = status.accepted_sequence;
+		_phase3_alignment_sequence_us = now;
+	}
+
+	if (_phase3_alignment_sequence_us == 0 || now < _phase3_alignment_sequence_us
+	    || now - _phase3_alignment_sequence_us > kPhase3ProgressMaxAgeUs) {
+		return false;
+	}
+
+	_phase3_alignment_boot_nonce = status.px4_boot_nonce;
+	_phase3_alignment_session = status.accepted_sender_session_id;
+	_phase3_alignment_generation = _armed_generation;
+	_phase3_alignment_ever_active = true;
+	_phase3_alignment_last_active_us = now;
+	return true;
+}
+
 void Commander::handleAutoDisarm()
 {
+	const hrt_abstime now = hrt_absolute_time();
+
+	// The Phase 5 acceptance is read on every cycle, and before any parameter is consulted.
+	//
+	// Both halves of that matter and they are the same reason twice. The boundary asks Commander to
+	// install a ground release and holds the aircraft until it is answered, so an answer that depended
+	// on `COM_DISARM_LAND` or `COM_DISARM_PRFLT` being non-zero would leave a vehicle configured with
+	// both disabled waiting forever for a handshake this side never performs -- a takeoff closed by a
+	// parameter that is not about the takeoff. And the session has to be supervised while the vehicle
+	// is *disarmed* too: `disarm()` is one of the ways it ends, including Commander's own auto-disarm,
+	// and a session whose ending is only noticed on the next arm is a session that outlives its
+	// flight. The parameters below still decide the disarm; they no longer decide whether the release
+	// is answered.
+	const px4::Phase5DisarmAcceptance::Verdict phase5 = phase5_update_acceptance(now);
+
 	// Auto disarm when landed or kill switch engaged
 	if (isArmed()) {
 
@@ -2346,14 +2836,97 @@ void Commander::handleAutoDisarm()
 			const bool auto_disarm_land_enabled = _param_com_disarm_land.get() > 0 && !_mission_in_progress
 							      && !_config_overrides.disable_auto_disarm;
 
-			if (auto_disarm_land_enabled && _have_taken_off_since_arming) {
+			// Phase 5. Two separate questions, answered by two separate things, and keeping them
+			// apart is the whole of the design:
+			//
+			//   * *May the stock landing dwell run?* That is a function of Commander's own accepted
+			//     session, not of the topic. Once Commander has admitted a session at the ground
+			//     release, a rollout status that has gone missing, gone stale, come from another
+			//     build or lost the ability to measure the stop keeps the parameter's own dwell held
+			//     off -- and Commander raises its own alarm about it. The supervision does not depend
+			//     on the thing it supervises still running.
+			//
+			//   * *May the auto-disarm act?* That is a function of the message, and of nothing else:
+			//     a fresh, in-protocol, identity-matched `disarm_ready` from a session the rollout
+			//     still says is live. There is no timer that reaches this and no fallback onto the
+			//     landed estimate, because the fallback would disarm an aircraft whose stop was never
+			//     measured -- the exact thing the stop criterion exists to prevent.
+			//
+			// Every flight without an accepted Phase 5 session -- which is every flight unless the
+			// mode manager asked and Commander admitted -- takes the branches below unchanged, so
+			// `COM_DISARM_LAND` keeps its meaning for the whole of the fleet. Manual disarm, the kill
+			// switch and the emergency paths do not come through here at all. The verdict itself was
+			// read at the top of this function, unconditionally; these branches are what its two
+			// decisions are *acted* on.
+			const bool phase5_holds = auto_disarm_land_enabled && phase5.suppress_landing_disarm;
+
+			if (phase5_holds) {
+				// Held off rather than allowed to run down: a dwell that had already expired would
+				// fire on the first cycle the hold ended, which would make the hold a delay rather
+				// than a condition.
+				_auto_disarm_landed.set_state_and_update(false, now);
+
+			} else if (phase5.disarm_authorized && auto_disarm_land_enabled
+				   && !_config_overrides.disable_auto_disarm) {
+				// The approval, consumed here and acted on through the ordinary disarm entry point.
+				// Re-checked in this very branch -- armed, landed, the session still accepted, and the
+				// evidence the approval rested on still holding -- because the approval came off a
+				// topic and the flight can move underneath it; `disarm_authorized` is a decision about
+				// *this* cycle, and this is the cycle that acts.
+				//
+				// `still_stopped` is the stop re-validated from the sample rather than from the
+				// publisher's summary of it: on the ground, a valid sample, a sample stamped within
+				// the bound the rollout itself holds it to, and a speed under the threshold. Without
+				// it the branch would consume a bool whose evidence had already gone stale, which is
+				// the timer-only disarm in a fresh costume.
+				const bool still_armed = isArmed();
+				const bool still_landed = _vehicle_land_detected.landed;
+				const bool still_accepted = phase5.accepted;
+				const bool still_stopped = phase5.stop_evidence_valid && phase5.approval_bound;
+
+				if (still_armed && still_landed && still_accepted && still_stopped) {
+					mavlink_log_info(&_mavlink_log_pub, "Phase 5 rollout verified stop, disarming\t");
+					events::send(events::ID("commander_p5_stop_verified_disarm"), events::Log::Info,
+						     "Phase 5 rollout verified a stop; landing auto-disarm released");
+					// Names the path for the record, immediately before the call that acts on it.
+					// `disarm()` consumes it only if it actually changes the arming state, so a call
+					// that is refused leaves nothing attributed to the Phase 5 approval.
+					_phase5_disarm_pending_transition = phase5_disarm_decision_s::TRANSITION_PHASE5_STOP;
+					disarm(arm_disarm_reason_t::landing);
+				}
+
+			} else if (auto_disarm_land_enabled && _have_taken_off_since_arming) {
 				_auto_disarm_landed.set_hysteresis_time_from(false, _param_com_disarm_land.get() * 1_s);
-				_auto_disarm_landed.set_state_and_update(_vehicle_land_detected.landed, hrt_absolute_time());
+				_auto_disarm_landed.set_state_and_update(_vehicle_land_detected.landed, now);
 
 			} else if (_param_com_disarm_prflt.get() > 0 && !_have_taken_off_since_arming) {
+				// The preflight inaction window, with the one bounded correction the flight evidence
+				// supports: a Phase 3 alignment that is provably running restarts it. Nothing else
+				// touches it -- there is no Phase 5 suppression here and no global disable -- and
+				// once the proof stops the ordinary window runs down from the last valid cycle, so a
+				// refusal, a stall, a stale status or an exit from alignment all restore exactly the
+				// behaviour the parameter describes.
+				//
+				// This exists because the window is shorter than a legitimate alignment: with the
+				// stock `COM_SPOOLUP_TIME` of 1 s and `COM_DISARM_PRFLT` of 10 s it fires at 11 s,
+				// which preempts any alignment that takes longer. Measured, not assumed -- see
+				// `test/phase5_commander_disarm_test.py`, which drives the production `Hysteresis`
+				// and the alignment proof together.
+				const bool alignment_active = phase3_alignment_active(now);
+
 				_auto_disarm_landed.set_hysteresis_time_from(false,
 						(_param_com_spoolup_time.get() + _param_com_disarm_prflt.get()) * 1_s);
-				_auto_disarm_landed.set_state_and_update(true, hrt_absolute_time());
+
+				if (alignment_active) {
+					// Restart the window rather than suppressing it: the timer is re-armed at the
+					// same bound every cycle the evidence is valid, so the extension is bounded by
+					// the evidence and by nothing else.
+					_auto_disarm_landed.set_state_and_update(false, now);
+					_auto_disarm_landed.set_state_and_update(true, now);
+
+				} else {
+					_auto_disarm_landed.set_state_and_update(true, now);
+				}
 			}
 
 			if (_auto_disarm_landed.get_state() && !_multicopter_throw_launch.isThrowLaunchInProgress()) {
@@ -2377,6 +2950,11 @@ void Commander::handleAutoDisarm()
 		_auto_disarm_landed.set_state_and_update(false, hrt_absolute_time());
 		_auto_disarm_killed.set_state_and_update(false, hrt_absolute_time());
 	}
+
+	// Published last, so the cycle that performs a Phase 5 disarm reports it in the same sample as the
+	// decision that authorized it. Publishing it beside the verdict at the top would leave the act one
+	// cycle behind the approval, which is the gap a reader would have to guess across.
+	publish_phase5_disarm_decision(phase5, hrt_absolute_time());
 }
 
 bool Commander::handleModeIntentionAndFailsafe()

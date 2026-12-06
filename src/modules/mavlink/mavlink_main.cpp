@@ -1533,6 +1533,27 @@ Mavlink::configure_streams_to_default(const char *configure_single_stream)
 		// Phase 3 bridge handshake: boot nonce and PX4-NED heading on the existing onboard link.
 		configure_stream_local("GROUND_ALIGNMENT_STATUS", 10.0f);
 #endif
+#if defined(MAVLINK_MSG_ID_PHASE5_LANDING_STATUS)
+		// Phase 5 landing handshake: armed flight session, NED heading and PX4's own landed
+		// eligibility on the same onboard link. Separate from the Phase 3 handshake because the
+		// bridge must be able to tell a post-takeoff landing from the takeoff roll it follows.
+		configure_stream_local("PHASE5_LANDING_STATUS", 10.0f);
+#endif
+#if defined(MAVLINK_MSG_ID_PHASE5_OPERATOR_GEOMETRY)
+		// Phase 5 operator status: read-only, and on the same onboard link as the handshake so the
+		// operator sees the geometry PX4 is actually flying beside the mission that was uploaded.
+		// Nothing consumes them back; they carry no setpoint and no command.
+		configure_stream_local("PHASE5_OPERATOR_GEOMETRY", 5.0f);
+#endif
+#if defined(MAVLINK_MSG_ID_PHASE5_OPERATOR_ORIGIN)
+		configure_stream_local("PHASE5_OPERATOR_ORIGIN", 5.0f);
+#endif
+#if defined(MAVLINK_MSG_ID_PHASE5_OPERATOR_ROLLOUT)
+		configure_stream_local("PHASE5_OPERATOR_ROLLOUT", 5.0f);
+#endif
+#if defined(MAVLINK_MSG_ID_PHASE5_OPERATOR_DISARM)
+		configure_stream_local("PHASE5_OPERATOR_DISARM", 5.0f);
+#endif
 
 		configure_stream_local("ADSB_VEHICLE", 5.f);
 		configure_stream_local("ATTITUDE_QUATERNION", 50.0f);

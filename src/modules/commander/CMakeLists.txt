@@ -80,3 +80,9 @@ px4_add_module(
 
 px4_add_unit_gtest(SRC mag_calibration_test.cpp LINKLIBS modules__commander)
 px4_add_functional_gtest(SRC ModeManagementTest.cpp LINKLIBS modules__commander)
+
+# The Phase 5 landing auto-disarm branch, inside the real module. A functional test rather than a
+# harness because the branch belongs to `Commander::handleAutoDisarm()`: its order, which parameter
+# owns which phase, and the re-check between the approval and the disarm are properties of the module
+# and cannot be observed from a test that owns the scheduling itself.
+px4_add_functional_gtest(SRC Phase5CommanderDisarmTest.cpp LINKLIBS modules__commander)

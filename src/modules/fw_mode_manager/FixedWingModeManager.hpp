@@ -43,6 +43,13 @@
 #include "launchdetection/LaunchDetector.h"
 #include "runway_takeoff/RunwayTakeoff.h"
 #include "runway_takeoff/GroundAlignment.h"
+#include "runway_takeoff/LandingAbort.h"
+#include "runway_takeoff/LandingSession.h"
+#include "runway_takeoff/Phase5DisarmHandshake.h"
+#include "runway_takeoff/Phase5Evidence.h"
+#include "runway_takeoff/Phase5LandingPlan.h"
+#include "runway_takeoff/Phase5Rollout.h"
+#include "runway_takeoff/Phase5RolloutLine.hpp"
 #include "ControllerConfigurationHandler.hpp"
 
 #include <float.h>
@@ -71,8 +78,20 @@
 #include <uORB/topics/fixed_wing_lateral_guidance_status.h>
 #include <uORB/topics/fixed_wing_longitudinal_setpoint.h>
 #include <uORB/topics/fixed_wing_runway_control.h>
+#include <uORB/topics/ground_alignment_status.h>
+#include <uORB/topics/mission.h>
+#include <uORB/topics/mission_result.h>
 #include <uORB/topics/phase4_handoff_bearing_status.h>
+#include <uORB/topics/phase5_disarm_handshake_ack.h>
+#include <uORB/topics/phase5_disarm_handshake_request.h>
+#include <uORB/topics/phase5_landing_evidence.h>
+#include <uORB/topics/phase5_landing_evidence_status.h>
+#include <uORB/topics/phase5_landing_target.h>
+#include <uORB/topics/phase5_rollout_status.h>
+#include <uORB/topics/phase5_rollout_line_status.h>
+#include <uORB/topics/phase5_session_record.h>
 #include <uORB/topics/landing_gear.h>
+#include <uORB/topics/landing_gear_wheel.h>
 #include <uORB/topics/launch_detection_status.h>
 #include <uORB/topics/normalized_unsigned_setpoint.h>
 #include <uORB/topics/parameter_update.h>
@@ -153,6 +172,16 @@ static constexpr float POST_TOUCHDOWN_CLAMP_TIME = 0.5f;
 // [] Stick deadzon
 static constexpr float kStickDeadBand = 0.06f;
 
+// [us] how long a published Phase 5 landing verdict may still be used by the ground-release gate.
+//
+// The navigator republishes the verdict on every navigator cycle, so this is not a bound on how often
+// the geometry is derived -- it is a bound on how long the gate may keep acting on a verdict nobody
+// is publishing any more. It is deliberately short: the gate's question is "is the landing geometry
+// of *this* flight validated", and a navigator that has stopped answering has not answered. Same
+// order as the airspeed-validity window above, for the same reason: a consumer gate that outlives its
+// producer by more than a few cycles is deciding on the strength of its own memory.
+static constexpr hrt_abstime kPhase5PlanMaxAgeUs = 1_s;
+
 class FixedWingModeManager final : public ModuleBase, public ModuleParams,
 	public px4::WorkItem
 {
@@ -192,6 +221,54 @@ private:
 	uORB::Subscription _vehicle_command_sub{ORB_ID(vehicle_command)};
 	uORB::Subscription _vehicle_land_detected_sub{ORB_ID(vehicle_land_detected)};
 	uORB::Subscription _vehicle_status_sub{ORB_ID(vehicle_status)};
+	// PX4-owned boot identity, published by GroundAlignment. The Phase 5 session record shares it
+	// so a handoff from a different boot can never be accepted as this boot's.
+	uORB::Subscription _ground_alignment_status_sub{ORB_ID(ground_alignment_status)};
+	// Phase 5 effective landing plan, published by the navigator from the same derivation whose
+	// overlay rewrites the mission items the position setpoints are made from. The ground-release
+	// gate below reads it so "the landing geometry has been validated" is a property of the geometry
+	// that is actually flown rather than of a second opinion about it.
+	uORB::Subscription _phase5_landing_target_sub{ORB_ID(phase5_landing_target)};
+	uORB::SubscriptionData<phase5_landing_target_s> _phase5_line_target_sub{ORB_ID(phase5_landing_target)};
+	uORB::SubscriptionData<mission_s> _phase5_line_mission_sub{ORB_ID(mission)};
+	runwaytakeoff::Phase5RolloutLine::Verdict _phase5_line_verdict{};
+	uint64_t _phase5_line_session_key{0};
+	uint64_t _phase5_line_boot_key{0};
+	uint8_t _phase5_line_heading_reset_counter{0};
+	bool _phase5_line_heading_reset_refused{false};
+
+	// Commander's answer to the ground-release handshake. The boundary asks before it lets the
+	// takeoff roll start and reads the answer here; the two topics exist because PX4 maps one `.msg`
+	// to one topic, and the request and the answer have different publishers.
+	uORB::Subscription _phase5_disarm_handshake_ack_sub{ORB_ID(phase5_disarm_handshake_ack)};
+	// The uploaded mission, for its identity alone. The gate holds a verdict between publications and
+	// has to be able to ask whether that verdict belongs to the mission loaded now; the armed session
+	// is not enough on its own, because a re-upload inside one armed session keeps the session and
+	// replaces the mission. `SubscriptionData` because the mission topic is published on change rather
+	// than continuously, so the last value has to survive the cycles in between; the gate calls
+	// `update()` itself, which is what makes `get()` the newest value rather than the one the
+	// constructor found.
+	uORB::SubscriptionData<mission_s> _mission_sub{ORB_ID(mission)};
+	// Whether the mission reached its end while this flight was flying it. The approved chain ends
+	// by the navigator leaving `AUTO_MISSION`, and it leaves it two ways -- because the mission
+	// finished, or because somebody took the vehicle out of it. Only the first is a normal end, and
+	// this is the fact that tells them apart: the same `mission_result.finished` Commander reads
+	// before it commands the change to `AUTO_LOITER`. Latest-value and published on change, so
+	// `update()` is called by hand and the latch, not the topic, is what carries across cycles.
+	uORB::SubscriptionData<mission_result_s> _mission_result_sub{ORB_ID(mission_result)};
+
+	// The wheel controller's own heartbeat, and the only way the rollout arbiter can know that a
+	// reset it published was actually read. `fixed_wing_runway_control` is latest-value and
+	// `FixedwingAttitudeControl` runs on a schedule of its own, so a neutral cycle can pass unseen --
+	// and the heading it exists to clear then survives the native NAN publish, which preserves a
+	// cached setpoint rather than clearing it. That controller is the topic's only publisher and
+	// writes it once per one of its cycles, so its stamp is exactly "the wheel controller ran".
+	//
+	// `SubscriptionData` rather than `SubscriptionCallback`: the stamp has to survive the cycles
+	// between the controller's publications, because what the arbiter compares is how recent the
+	// consumer's last run was, not whether it ran on this particular cycle. Read-only; nothing here
+	// publishes to it.
+	uORB::SubscriptionData<landing_gear_wheel_s> _landing_gear_wheel_sub{ORB_ID(landing_gear_wheel)};
 
 	uORB::Publication<vehicle_local_position_setpoint_s> _local_pos_sp_pub{ORB_ID(vehicle_local_position_setpoint)};
 	uORB::Publication<position_controller_landing_status_s>	_pos_ctrl_landing_status_pub{ORB_ID(position_controller_landing_status)};
@@ -205,6 +282,15 @@ private:
 	uORB::Publication<fixed_wing_lateral_guidance_status_s> _fixed_wing_lateral_guidance_status_pub{ORB_ID(fixed_wing_lateral_guidance_status)};
 	uORB::Publication<fixed_wing_runway_control_s> _fixed_wing_runway_control_pub{ORB_ID(fixed_wing_runway_control)};
 	uORB::Publication<phase4_handoff_bearing_status_s> _phase4_handoff_bearing_status_pub{ORB_ID(phase4_handoff_bearing_status)};
+	uORB::Publication<phase5_session_record_s> _phase5_session_record_pub{ORB_ID(phase5_session_record)};
+	uORB::Publication<phase5_rollout_status_s> _phase5_rollout_status_pub{ORB_ID(phase5_rollout_status)};
+	uORB::Publication<phase5_rollout_line_status_s> _phase5_rollout_line_status_pub{ORB_ID(phase5_rollout_line_status)};
+	uORB::Publication<phase5_disarm_handshake_request_s> _phase5_disarm_handshake_request_pub{ORB_ID(phase5_disarm_handshake_request)};
+	// The bridge-ward handshake: which flight this is, which way it is pointing, and whether
+	// post-landed evidence may be formed for it at all. Published every cycle so the bridge never has
+	// to infer an eligibility it cannot see, and so a bridge that has gone quiet is distinguishable
+	// from one that is sending and being refused.
+	uORB::Publication<phase5_landing_evidence_status_s> _phase5_landing_evidence_status_pub{ORB_ID(phase5_landing_evidence_status)};
 
 	position_setpoint_triplet_s _pos_sp_triplet{};
 	vehicle_control_mode_s _control_mode{};
@@ -254,9 +340,17 @@ private:
 
 	double _current_latitude{0};
 	double _current_longitude{0};
+	// [us] Publication time of the vehicle_global_position sample behind the two values above. The
+	// Phase 5 session record bounds the freshness of a capture by both estimator inputs, so a stall
+	// in the global position can never be masked by a still-fresh local position.
+	hrt_abstime _current_global_position_timestamp{0};
 	float _current_altitude{0.f};
 
 	float _yaw{0.0f};
+	// [us] Publication time of the `vehicle_attitude` sample `_yaw` was taken from. The Phase 5
+	// handshake publishes the heading together with its own sample time, so the bridge can tell a
+	// heading that is merely present from one that is current, exactly as the Phase 3 handshake does.
+	hrt_abstime _attitude_timestamp{0};
 	float _yawrate{0.0f};
 	float _pitch{0.0f}; // [rad] current pitch angle from attitude
 	float _throttle{0.0f}; // [0-1] last set throttle
@@ -269,6 +363,11 @@ private:
 	float _reference_altitude{NAN}; // [m AMSL] altitude of the local projection reference point
 
 	bool _landed{true};
+
+	// When `_landed` was measured. The Phase 5 gate ages the estimate against this rather than
+	// trusting the flag on its own: a subscriber keeps the last sample it was handed, so a flag with
+	// no stamp cannot tell a landed vehicle from a land detector that stopped publishing.
+	uint64_t _landed_timestamp{0};
 
 	// MANUAL MODES
 
@@ -315,6 +414,58 @@ private:
 	// class handling runway takeoff for fixed-wing UAVs with steerable wheels
 	RunwayTakeoff _runway_takeoff;
 	GroundAlignment _ground_alignment;
+
+	// PX4-owned Phase 5 landing-session record. Deliberately a sibling of GroundAlignment rather
+	// than part of it: its lifetime must outlive GroundAlignment's takeoff-only reset so the
+	// pre-Arm and handoff captures stay valid through takeoff and the landing mission.
+	LandingSession _landing_session;
+	// Last PX4-owned boot identity observed on `ground_alignment_status`. Latched here because the
+	// uORB subscription only yields a value when the publisher emits, while the session record needs
+	// the identity on every cycle it evaluates a capture.
+	uint64_t _px4_boot_nonce{0};
+
+	// Phase 5 landing-rollout arbitration. A sibling of the session record for the same reason: the
+	// record says which flight this is, and this says who owns the nose wheel on it and when the
+	// rollout has stopped. Evaluated on every cycle in every mode so the disarm approval is a
+	// property of the flight rather than of whichever controller happens to be running.
+	Phase5Rollout::State _phase5_rollout_state{};
+	Phase5Rollout::Verdict _phase5_rollout_verdict{};
+	// The stamp of the newest `fixed_wing_runway_control` frame this module published, from any of its
+	// publish sites, or zero when it has published none since it started. The wheel controller decides
+	// whether to follow a heading or clear itself from the age of that stamp, so this is the record the
+	// arbiter needs to recognise the one condition in which the controller provably clears its own
+	// cache without being told to. See `publish_runway_control`.
+	uint64_t _last_runway_control_publish_us{0};
+	// Post-landed rollout evidence from the Phase 5 bridge. A *dedicated* topic, not the Phase 3
+	// request one: the two carry the same kind of thing but are bound to different flights -- this
+	// one to an armed session, the Phase 3 one to a boot -- and a shared topic would let a Phase 3
+	// takeoff-alignment request be drained as post-landed rollout evidence, or the reverse. Nothing
+	// on this path can reach the takeoff request queue.
+	//
+	// The lease is the TTL the message itself declared, measured from PX4's own receive stamp, so a
+	// bridge that stops releases the wheel instead of freezing the last heading it delivered. The
+	// admissibility rules live in `Phase5Evidence`, which the host suite executes; this member is
+	// only the state they carry between cycles.
+	uORB::Subscription _phase5_evidence_sub{ORB_ID(phase5_landing_evidence)};
+	Phase5Evidence::State _phase5_evidence_state{};   // the latch, lease and replay bookkeeping
+	Phase5Evidence::Verdict _phase5_evidence_verdict{};
+	// The rollout's two alarm edges, one per axis. Both conditions last for as long as their cause
+	// does, so the operator event is raised on the transition into the condition rather than every
+	// cycle at 50 Hz, and re-armed when the condition clears so a later episode is reported again.
+	bool _phase5_rollout_evidence_alarm_sent{false};
+	bool _phase5_rollout_stop_alarm_sent{false};
+	// The cleanup axis' two edges. `cleanup_suspended` is the ordinary "owed but not yet publishable"
+	// state and clears itself as soon as a window opens; `cleanup_fault` is the latched one that only
+	// an operator can resolve. They are tracked separately because the fault is raised at Emergency
+	// and must not be de-armed by a suspension that comes and goes underneath it.
+	bool _phase5_rollout_cleanup_suspended_sent{false};
+	bool _phase5_rollout_cleanup_fault_sent{false};
+	// The ownership ledger's own fault, which is a different failure from the two above: the arbiter
+	// could not establish which consumer owns the wheel, or the facility could not record what it was
+	// asked to record. It is latched in the facility, sticky across sessions, and forbids a new Phase 5
+	// owner -- so it is raised at Emergency on its edge and never de-armed, because nothing that happens
+	// later makes it untrue.
+	bool _phase5_registry_fault_sent{false};
 	// Latch that this PX4 boot is configured for the isolated Phase 3 path.
 	// It distinguishes the stock G3_ALIGN_EN=0 baseline from a Phase 3 cycle
 	// whose local authorization is later revoked.
@@ -323,6 +474,107 @@ private:
 	// Post-liftoff Phase 3 cycles keep the wheel neutral so the physical steering
 	// joint cannot be actuated in the air.
 	bool _phase3_handoff_heading_hold_active{false};
+
+	// Phase 5 ground-release gate. The last verdict the navigator published, with the flight it was
+	// derived for. `timestamp == 0` means no verdict has been received at all, so "nothing has been
+	// derived yet" is distinguishable from "the derivation refused"; both hold the release, but only
+	// the second is a fault the operator has to fix, and the alarm text says which.
+	//
+	// The provenance is kept beside the verdict rather than assumed. A verdict outlives the cycle it
+	// arrived on -- `update()` does not redeliver, so the cached values stand until the next
+	// publication -- and without the identity of the flight it was derived for it would go on
+	// speaking for whatever flight came next. `provenanceMatches()` is what decides whether it still
+	// may. `_phase5_inhibit_alarm_sent` makes the alarm fire on the edge rather than every cycle.
+	runwaytakeoff::Phase5LandingPlan::PlanProvenance _phase5_plan_provenance{};
+	bool _phase5_plan_valid{false};
+	uint8_t _phase5_plan_reason{0};
+	bool _phase5_inhibit_alarm_sent{false};
+
+	// Phase 5 ground-release handshake, the state the boundary keeps between cycles while it waits
+	// for Commander's answer.
+	//
+	// The transaction is recomputed only when the flight it is about changes, so every request
+	// published while the boundary waits carries the *same* id: a repeat asks Commander to re-affirm
+	// an installation, not to start a new one. `_phase5_release_installed_us` is Commander's answer
+	// as read by this side, and the arm cycle is carried with it because the installation is bound to
+	// *that* cycle -- a rearm, or a disarm and rearm inside one armed life, is what makes an old answer
+	// stop speaking for the flight. `_phase5_release_attempt` counts boundary entries within one
+	// flight, so a release that was refused and then reattempted is a different transaction rather
+	// than a replayed one.
+	runwaytakeoff::Phase5DisarmHandshake::Identity _phase5_release_identity{};
+	uint64_t _phase5_release_transaction{0};
+	// Commander's generation, kept for the operator-facing message only. It is never compared against
+	// a live flight: this side has no source for it but the answer it is validating, so a comparison
+	// would be the answer agreeing with itself. The arm edge below is what the installation is held
+	// against, because that is the one form of the same fact this side reads for itself.
+	uint64_t _phase5_release_generation{0};
+	// The moment the arm cycle the installation was granted in began, as `vehicle_status.armed_time`
+	// stated it at install -- cross-checked against this side's own read of that topic before the
+	// installation was taken, and re-checked against it every cycle the release is held.
+	uint64_t _phase5_release_arm_edge{0};
+	uint64_t _phase5_release_installed_us{0};
+	uint32_t _phase5_release_attempt{0};
+	uint8_t _phase5_release_refusal{runwaytakeoff::Phase5DisarmHandshake::REFUSAL_NOT_RECEIVED};
+	bool _phase5_release_alarm_sent{false};
+
+	// The rollout status topic's own identity and the landed edge it counts. Observation only:
+	// nothing in the wheel path, the evidence gate or the disarm handshake reads any of these, and
+	// the publisher is the only writer.
+	//
+	// `_phase5_rollout_cycle_sequence` is monotone for the life of the process, so it counts
+	// publications rather than edges and never needs resetting. The landed edge is the opposite --
+	// it is scoped to the armed session, because a count that carried across a disarm would be a
+	// count of two flights -- so it is reset where the session key changes, in the publisher, which
+	// is the one place the published session identity is in hand. `_phase5_landed_previous` is the
+	// level the last publication saw, so the edge is the publisher's own observation and not an
+	// inference from a timeline it did not witness.
+	uint32_t _phase5_rollout_cycle_sequence{0};
+	uint32_t _phase5_landed_transitions{0};
+	uint64_t _phase5_landed_transition_us{0};
+	uint64_t _phase5_rollout_session_key{0};
+	bool _phase5_landed_previous{true};
+
+	// The mission's own ending, recorded as the *instant it was reported* rather than as a flag, and
+	// cleared with the flight. The chain test below reads it to keep the commander-commanded
+	// `AUTO_LOITER` of a completed mission inside the approved chain, which is what makes a landing
+	// rollout after a normal mission completion still Phase 5's.
+	//
+	// A stamp and not a bool, because the question is not "did a mission finish" but "did *this*
+	// loiter answer a completion" -- and that is a question about order, which a bool cannot carry.
+	// The navigator reports `finished` on the topic and Commander commands `AUTO_LOITER` in answer to
+	// it, and those are two independent publications read by this module on its own schedule: the
+	// state may already have changed by the time this side reads the result that caused the change.
+	// Judging the completion by the state it was *seen from* therefore made the answer depend on which
+	// of two readers won a race it was never meant to be part of -- and losing it cleared the session
+	// at the end of every nominal flight, exactly where the rollout this chain supervises begins.
+	// Judging it by the stamps instead asks the question that was always meant: the completion was
+	// reported before this flight entered loiter, so the loiter is what answered it.
+	//
+	// Zero means no completion is standing. The arm edge below is the other half of the ordering: a
+	// completion stamped before this flight armed is the previous flight's, and the comparison against
+	// the stale stamp is what keeps it from being inherited.
+	hrt_abstime _phase5_mission_finished_us{0};
+
+	// The instant the transition into `AUTO_LOITER` was published, taken from the `vehicle_status` that
+	// carried it, or zero when the vehicle is not in that state. Held as the transition instant rather
+	// than as a bool so that it can be compared with the completion stamp above; re-stamped on each
+	// entry into the state, because two loiters separated by another mode are two different answers and
+	// a stamp carried across them would make the second one look like it had been running since the
+	// first.
+	//
+	// It is the *publication's* stamp and not the cycle's `now` for the reason the comparison exists:
+	// the estimator publishes before the navigator's result, so a completion ordered against the
+	// sample is always ordered after -- which is the nominal ending read as an exit -- and the sample
+	// is the only other clock available here, because the internal path (the sample) is the only one
+	// that can be in `AUTO_LOITER` at all; the external-nav-state caller is in an external state by
+	// construction. Commander publishes this message after acting on that result, so the two stamps
+	// are the flight's own order.
+	hrt_abstime _phase5_loiter_since_us{0};
+
+	// The nav state this side saw last cycle, so that entering `AUTO_LOITER` is recognisable as an
+	// edge. Without it the stamp above would be "since this module started", which is a bound on
+	// nothing.
+	uint8_t _phase5_previous_nav_state{vehicle_status_s::NAVIGATION_STATE_MAX};
 
 	bool _skipping_takeoff_detection{false};
 
@@ -672,6 +924,131 @@ private:
 
 	float get_manual_airspeed_setpoint();
 
+	/**
+	 * @brief Advances and publishes the Phase 5 landing-session record.
+	 *
+	 * Runs every cycle in every mode, so the pre-Arm capture is taken from the actual estimate
+	 * while disarmed and does not depend on the vehicle already being in a takeoff mode.
+	 */
+	void update_landing_session(const hrt_abstime now);
+
+	// Phase 5 landing rollout. `update_phase5_rollout` evaluates the arbiter once per cycle and is
+	// the only writer of `_phase5_rollout_verdict`; the landing controllers read that verdict and
+	// never evaluate the policy themselves, so the disarm approval cannot be computed twice with two
+	// different answers.
+	void update_phase5_rollout(const hrt_abstime now);
+	// Overwrite the wheel fields of a landing publish with the arbiter's decision. Returns without
+	// touching anything when the arbiter is not the authority for this cycle, which is every cycle
+	// before the vehicle is landed -- the stock landing publish is then byte for byte the pre-Phase 5
+	// one. Nothing else in the message is modified: the nudge rate, the takeoff state and the whole
+	// longitudinal path, including the native Landing throttle schedule, stay native.
+	void apply_phase5_rollout_wheel_control(fixed_wing_runway_control_s &control) const;
+
+	// The single writer of `fixed_wing_runway_control`, and the record of when it last wrote. Every
+	// publish site in this module goes through it, so `_last_runway_control_publish_us` is the age of
+	// the topic rather than of the cycle: a cycle that publishes nothing must leave the topic to age,
+	// because that aging is what the wheel controller reads when it decides to clear its own cache.
+	void publish_runway_control(const fixed_wing_runway_control_s &control);
+
+	// The rollout publisher. `apply_phase5_rollout_wheel_control` can only reach the wheel from inside
+	// a controller that already publishes `fixed_wing_runway_control`, and after the Navigator LAND
+	// item completes no such controller runs: the setpoint becomes IDLE, `set_control_mode_current`
+	// selects `FW_POSCTRL_MODE_AUTO`, and `control_auto()` publishes nothing. The topic then goes
+	// stale, `FixedwingAttitudeControl` drops the cached setpoint and hands the wheel to the manual
+	// yaw stick -- so the arbiter's release cycle and its native fallback never reach the actuator in
+	// exactly the window they were written for.
+	//
+	// The plan requires that window to be covered: PRD step 5 (".omx/plans/prd-phase5-landing-heading.md")
+	// -- "Keep the native rollout steering branch available even if Navigator advances/completes LAND
+	// after landed=true" -- and its risk controls ("retain native steering across Mission
+	// completion"), asserted by the test specification's "fallback+alarm persists after Mission
+	// completion". This is that publisher, and it is the Phase 5 wiring PRD step 7 grants.
+	//
+	// It never adds a second writer to the topic: `Phase5Rollout::wheelPublishAllowed` refuses any
+	// cycle on which a controller already published, and refuses the forced-`landed` takeoff ground
+	// roll with it. With `P5R_EN` clear the verdict is never authoritative and this publishes nothing.
+	void publish_phase5_rollout_wheel_control(const hrt_abstime now);
+	Phase5Rollout::WheelPublisher phase5_rollout_wheel_publisher() const;
+
+	// The bridge-ward half of the Phase 5 evidence path: it carries the flight identity, the heading
+	// and its sample time, PX4's own `landing_eligible` answer, and the admission result of the last
+	// message read. It runs on every cycle in every mode, so the bridge is told that post-landed
+	// evidence is not yet formable rather than having to infer it from silence.
+	//
+	// The eligibility published here is `Phase5Evidence::landing_eligible`, and nothing else in the
+	// tree may compute a second opinion about it: the bridge gates on this field, so a divergence
+	// between what PX4 admits and what PX4 advertises would be a gate the bridge cannot see.
+	void publish_phase5_landing_evidence_status(const hrt_abstime now);
+
+	// The operator-facing half of the rollout arbitration: one arbitration decision per cycle, the
+	// fields that decision produced, and the disarm approval.
+	//
+	// The publisher for the cycle is a *parameter* rather than a lookup, because the two run paths
+	// call this at different points and only one of them has a publisher to name. The main path calls
+	// it after the dispatch and after `publish_phase5_rollout_wheel_control()`, so
+	// `phase5_rollout_wheel_publisher()` is this cycle's answer. The external-navigation path
+	// dispatches no controller at all, so nothing publishes the wheel topic there and
+	// `PUBLISHER_ELSEWHERE` -- a publisher that is not this arbiter's window -- is the honest value;
+	// reading `_control_mode_current` on that path would report whatever the last internal cycle left
+	// behind. The ownership published from this is `arbiterOwnsWheelContent`, never the verdict's own
+	// `authoritative`, so the topic cannot claim a frame another controller wrote.
+	void publish_phase5_rollout_status(const hrt_abstime now, Phase5Rollout::WheelPublisher publisher);
+	bool phase5_rollout_manual_override() const;
+
+	/**
+	 * Read the wheel consumer's report back into the ownership ledger, and close what it closes.
+	 *
+	 * The consumer reports on the frame it already publishes, so this reads the newest one -- a report
+	 * always describes a cycle that has already finished, never the one about to run. Two closures are
+	 * possible: a receipt from the instance that held the wheel, and a rebuild proof when the instance
+	 * that held it no longer exists. Both are the facility's to accept or refuse; this function only
+	 * carries the frame to it, and the receipt is matched against a registration that is read on both
+	 * sides of the match so that a registration which moved underneath it is seen to have moved.
+	 */
+	void settle_phase5_wheel_ledger(const hrt_abstime now);
+
+	/**
+	 * Raise the arbiter's alarms to the operator, once per episode, on the channel that reaches them.
+	 *
+	 * The verdict's `alarm` and `stop_evidence_alarm` fields state the two conditions, but the status
+	 * topic that carries them is a log field: Commander reads four fields out of it and drops the
+	 * rest, and nothing streams it to a ground station. A condition stated only there is a condition
+	 * stated to nobody, so each axis also raises a critical event, which is what an operator actually
+	 * sees. The events are edge-triggered because both conditions persist; the flags re-arm when the
+	 * condition clears, so a second episode is reported rather than silenced by the first.
+	 *
+	 * Neither alarm changes a decision. In particular the stop-evidence alarm does not release the
+	 * disarm deferral, because the fallback it would hand back to Commander disarms on the landing
+	 * estimate alone and so would disarm an aircraft whose stop was never measured.
+	 */
+	void raise_phase5_rollout_alarms();
+
+	/**
+	 * Refresh the Phase 5 landing-plan subscription and answer whether the ground release is held.
+	 *
+	 * The decisions themselves are `Phase5LandingPlan::provenanceMatches()` and
+	 * `Phase5LandingPlan::groundReleaseBlocked()`, so what this adds is the uORB plumbing, the
+	 * identity of the current flight and the alarm; neither rule is restated here, and both are
+	 * shared with the integration test rather than reimplemented beside it. Raises a rate-limited
+	 * critical event on the transition into inhibition.
+	 */
+	bool phase5_ground_release_blocked(const hrt_abstime now);
+
+	/**
+	 * The Phase 5 ground-release handshake, as the boundary sees it: whether the release may be
+	 * taken, asking Commander if it may not yet.
+	 *
+	 * Returns true once Commander has accepted this flight's request for this generation and the
+	 * acceptance is still current. Until then it publishes the request (idempotently -- the same
+	 * transaction for as long as the flight does not change) and returns false, so the caller holds.
+	 *
+	 * There is deliberately no true-by-timeout. What is being waited for is a takeoff, and what
+	 * would be assumed by a timeout is a permission Commander never gave; a refusal or a silence
+	 * keeps the release closed and raises an alarm the operator can act on. Raises a critical event
+	 * on the edge into a refusal so a held takeoff is reported rather than looking like a hang.
+	 */
+	bool phase5_release_installed(const hrt_abstime now);
+
 	void reset_takeoff_state();
 	void reset_landing_state();
 
@@ -894,6 +1271,13 @@ private:
 		(ParamFloat<px4::params::FW_WING_SPAN>) _param_fw_wing_span,
 		(ParamFloat<px4::params::FW_WING_HEIGHT>) _param_fw_wing_height,
 		(ParamBool<px4::params::RWTO_NUDGE>) _param_rwto_nudge,
+		(ParamBool<px4::params::P5G_EN>) _param_p5g_en,
+		(ParamBool<px4::params::P5R_EN>) _param_p5r_en,
+		(ParamBool<px4::params::P5R_LINE_EN>) _param_p5r_line_en,
+		(ParamFloat<px4::params::P5R_LINE_T>) _param_p5r_line_t,
+		(ParamFloat<px4::params::P5R_LINE_ANG>) _param_p5r_line_ang,
+		(ParamFloat<px4::params::P5R_STOP_SPD>) _param_p5r_stop_spd,
+		(ParamFloat<px4::params::P5R_STOP_DWELL>) _param_p5r_stop_dwell,
 		(ParamBool<px4::params::G3_ALIGN_EN>) _param_g3_align_en,
 		(ParamFloat<px4::params::G3_ALIGN_THR>) _param_g3_align_thr,
 		(ParamFloat<px4::params::P3A_TOL>) _param_g3_align_tol,

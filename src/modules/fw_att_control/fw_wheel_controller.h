@@ -64,6 +64,36 @@ public:
 
 	void reset_integrator() { _integrator = 0.f; }
 
+	/**
+	 * @brief Clear the state a Phase 5 heading ownership left in this controller.
+	 *
+	 * Restores the three fields a reserved heading can leave non-neutral -- the last output, the
+	 * integrator and the body-rate setpoint -- to zero, and nothing else. It is deliberately not a
+	 * generalisation of `reset_integrator()` and it does not replace it: the neutral branch of the
+	 * attitude controller keeps calling `reset_integrator()` exactly as it did, and the invalid-input
+	 * branch of `control_bodyrate()` keeps returning the last output exactly as it did.
+	 *
+	 * It exists because both of those behave as designed and are therefore not sufficient here. A
+	 * reserved heading survives a `NaN` heading publish, because the attitude controller only captures
+	 * the current yaw when its cache is *already* non-finite; and a non-finite angular-rate input
+	 * returns the last output rather than zero, so a wheel handed "no heading" can still be steering
+	 * on a heading from an earlier flight. Clearing all three puts the controller into an explicitly
+	 * defined neutral state, and that defined state is the only one in which handing the wheel back to
+	 * native steering is sound.
+	 *
+	 * It is a stronger statement than "this controller has never run", and it is not the same one: the
+	 * three fields below carry no declared starting value, so a controller that has never run holds
+	 * whatever its storage happened to hold. The clear is defined; the absence of a run is not.
+	 *
+	 * Unconditional by construction: a clear that can be skipped is a clear that will be.
+	 */
+	void clear_phase5_owned_state()
+	{
+		_last_output = 0.f;
+		_integrator = 0.f;
+		_body_rate_setpoint = 0.f;
+	}
+
 private:
 	float _tc;
 	float _k_p;
@@ -71,6 +101,10 @@ private:
 	float _k_ff;
 	float _integrator_max;
 	float _max_rate;
+	// These three are the state a heading ownership can leave behind: `clear_phase5_owned_state()`
+	// above restores exactly these and nothing else. Nothing here declares a starting value for them,
+	// so a controller this class has not run yet holds indeterminate values -- which is why the clear
+	// exists, and why it is not a synonym for "never run".
 	float _last_output;
 	float _integrator;
 	float _body_rate_setpoint;

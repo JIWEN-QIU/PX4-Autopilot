@@ -32,6 +32,7 @@
  ****************************************************************************/
 
 #include "FwLateralLongitudinalControl.hpp"
+#include "Phase5NativeLandingIdle.hpp"
 #include <px4_platform_common/events.h>
 
 using math::constrain;
@@ -211,12 +212,15 @@ void FwLateralLongitudinalControl::Run()
 			// If the both altitude and height rate are set, set altitude setpoint to NAN
 			const float altitude_sp = PX4_ISFINITE(_long_control_sp.height_rate) ? NAN : _long_control_sp.altitude;
 
+			// Honour native LAND's zero request only in a verified post-landed Phase5 window.
+			const bool phase5_native_idle = phase5NativeLandingIdleAllowed(hrt_absolute_time());
+
 			current_flight_phase = tecs_update_pitch_throttle(control_interval, altitude_sp,
 					       airspeed_sp_eas,
 					       _long_configuration.pitch_min,
 					       _long_configuration.pitch_max,
-					       _long_configuration.throttle_min,
-					       _long_configuration.throttle_max,
+					       phase5_native_idle ? 0.f : _long_configuration.throttle_min,
+					       phase5_native_idle ? 0.f : _long_configuration.throttle_max,
 					       _long_configuration.sink_rate_target,
 					       _long_configuration.climb_rate_target,
 					       _long_configuration.disable_underspeed_protection,
@@ -804,6 +808,11 @@ void FwLateralLongitudinalControl::setDefaultLongitudinalControlConfiguration(hr
 
 void FwLateralLongitudinalControl::updateLongitudinalControlConfiguration(const longitudinal_control_configuration_s &configuration_in) {
 	_long_configuration.timestamp = configuration_in.timestamp;
+	_phase5_native_zero_request = PX4_ISFINITE(configuration_in.throttle_min)
+		&& PX4_ISFINITE(configuration_in.throttle_max)
+		&& fabsf(configuration_in.throttle_min) <= FLT_EPSILON
+		&& fabsf(configuration_in.throttle_max) <= FLT_EPSILON;
+
 
 	if (PX4_ISFINITE(configuration_in.pitch_min)) {
 		_long_configuration.pitch_min = math::constrain(configuration_in.pitch_min, radians(_param_fw_p_lim_min.get()), radians(_param_fw_p_lim_max.get()));
@@ -846,6 +855,37 @@ void FwLateralLongitudinalControl::updateLongitudinalControlConfiguration(const 
 	} else {
 		_long_configuration.speed_weight = _param_t_spdweight.get();
 	}
+}
+
+bool FwLateralLongitudinalControl::phase5NativeLandingIdleAllowed(hrt_abstime now)
+{
+	_phase5_idle_land_sub.update();
+	_phase5_idle_rollout_sub.update();
+	_phase5_idle_session_sub.update();
+	const auto &land = _phase5_idle_land_sub.get();
+	const auto &rollout = _phase5_idle_rollout_sub.get();
+	const auto &record = _phase5_idle_session_sub.get();
+	phase5_native_idle::Inputs i{};
+	i.native_zero_request = _phase5_native_zero_request && !PX4_ISFINITE(_long_control_sp.throttle_direct);
+	i.armed = _control_mode_sub.get().flag_armed;
+	i.automatic = _control_mode_sub.get().flag_control_auto_enabled;
+	i.land_detected = land.landed && _landed;
+	i.record_valid = record.valid;
+	i.rollout_enabled = rollout.enabled;
+	i.rollout_active = rollout.session_active;
+	i.rollout_landed = rollout.landed;
+	i.armed_time = _vehicle_status_sub.get().armed_time;
+	i.record_arm_time = record.arm_timestamp;
+	i.record_timestamp = record.timestamp;
+	i.record_boot = record.px4_boot_nonce;
+	i.record_session = record.armed_session_id;
+	i.rollout_timestamp = rollout.timestamp;
+	i.rollout_boot = rollout.px4_boot_nonce;
+	i.rollout_session = rollout.armed_session_id;
+	i.landed_transition = rollout.landed_transition_us;
+	i.land_timestamp = land.timestamp;
+	i.configuration_timestamp = _long_configuration.timestamp;
+	return phase5_native_idle::allowed(i, now);
 }
 
 float FwLateralLongitudinalControl::getLoadFactor() const

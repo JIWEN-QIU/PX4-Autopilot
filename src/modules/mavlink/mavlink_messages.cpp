@@ -79,6 +79,21 @@
 #if defined(MAVLINK_MSG_ID_GROUND_ALIGNMENT_STATUS)
 #include "streams/GROUND_ALIGNMENT_STATUS.hpp"
 #endif
+#if defined(MAVLINK_MSG_ID_PHASE5_LANDING_STATUS)
+#include "streams/PHASE5_LANDING_STATUS.hpp"
+#endif
+#if defined(MAVLINK_MSG_ID_PHASE5_OPERATOR_GEOMETRY)
+#include "streams/PHASE5_OPERATOR_GEOMETRY.hpp"
+#endif
+#if defined(MAVLINK_MSG_ID_PHASE5_OPERATOR_ORIGIN)
+#include "streams/PHASE5_OPERATOR_ORIGIN.hpp"
+#endif
+#if defined(MAVLINK_MSG_ID_PHASE5_OPERATOR_ROLLOUT)
+#include "streams/PHASE5_OPERATOR_ROLLOUT.hpp"
+#endif
+#if defined(MAVLINK_MSG_ID_PHASE5_OPERATOR_DISARM)
+#include "streams/PHASE5_OPERATOR_DISARM.hpp"
+#endif
 #include "streams/GLOBAL_POSITION_INT.hpp"
 #if defined(MAVLINK_MSG_ID_GNSS_INTEGRITY)
 #include "streams/GNSS_INTEGRITY.hpp"
@@ -525,6 +540,21 @@ static const StreamListItem streams_list[] = {
 #endif // GLOBAL_POSITION_SENSOR_HPP
 #if defined(MAVLINK_MSG_ID_GROUND_ALIGNMENT_STATUS)
 	create_stream_list_item<MavlinkStreamGroundAlignmentStatus>(),
+#endif
+#if defined(MAVLINK_MSG_ID_PHASE5_LANDING_STATUS)
+	create_stream_list_item<MavlinkStreamPhase5LandingStatus>(),
+#endif
+#if defined(MAVLINK_MSG_ID_PHASE5_OPERATOR_GEOMETRY)
+	create_stream_list_item<MavlinkStreamPhase5OperatorGeometry>(),
+#endif
+#if defined(MAVLINK_MSG_ID_PHASE5_OPERATOR_ORIGIN)
+	create_stream_list_item<MavlinkStreamPhase5OperatorOrigin>(),
+#endif
+#if defined(MAVLINK_MSG_ID_PHASE5_OPERATOR_ROLLOUT)
+	create_stream_list_item<MavlinkStreamPhase5OperatorRollout>(),
+#endif
+#if defined(MAVLINK_MSG_ID_PHASE5_OPERATOR_DISARM)
+	create_stream_list_item<MavlinkStreamPhase5OperatorDisarm>(),
 #endif
 };
 

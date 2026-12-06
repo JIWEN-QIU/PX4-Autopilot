@@ -72,6 +72,7 @@
 #include <uORB/topics/follow_target.h>
 #include <uORB/topics/generator_status.h>
 #include <uORB/topics/ground_alignment_request.h>
+#include <uORB/topics/phase5_landing_evidence.h>
 #include <uORB/topics/gimbal_manager_set_attitude.h>
 #include <uORB/topics/gimbal_manager_set_manual_control.h>
 #include <uORB/topics/gimbal_device_information.h>
@@ -172,6 +173,9 @@ private:
 	void handle_message_generator_status(mavlink_message_t *msg);
 #if defined(MAVLINK_MSG_ID_GROUND_ALIGNMENT_REQUEST)
 	void handle_message_ground_alignment_request(mavlink_message_t *msg);
+#endif
+#if defined(MAVLINK_MSG_ID_PHASE5_LANDING_EVIDENCE)
+	void handle_message_phase5_landing_evidence(mavlink_message_t *msg);
 #endif
 	void handle_message_set_gps_global_origin(mavlink_message_t *msg);
 	void handle_message_gps_rtcm_data(mavlink_message_t *msg);
@@ -326,6 +330,9 @@ private:
 	uORB::Publication<generator_status_s>			_generator_status_pub{ORB_ID(generator_status)};
 #if defined(MAVLINK_MSG_ID_GROUND_ALIGNMENT_REQUEST)
 	uORB::Publication<ground_alignment_request_s>	_ground_alignment_request_pub{ORB_ID(ground_alignment_request)};
+#endif
+#if defined(MAVLINK_MSG_ID_PHASE5_LANDING_EVIDENCE)
+	uORB::Publication<phase5_landing_evidence_s>	_phase5_landing_evidence_pub{ORB_ID(phase5_landing_evidence)};
 #endif
 	uORB::Publication<vehicle_attitude_s>			_attitude_pub{ORB_ID(vehicle_attitude)};
 	uORB::Publication<vehicle_attitude_setpoint_s>		_att_sp_pub{ORB_ID(vehicle_attitude_setpoint)};

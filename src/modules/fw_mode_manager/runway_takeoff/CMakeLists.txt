@@ -33,5 +33,13 @@
 
 px4_add_library(runway_takeoff
 	GroundAlignment.cpp
+	LandingAbort.cpp
+	LandingGeometry.cpp
+	LandingSession.cpp
+	Phase5Evidence.cpp
+	Phase5LandingFault.cpp
+	Phase5LandingPlan.cpp
+	Phase5MissionOverlay.cpp
+	Phase5Rollout.cpp
 	RunwayTakeoff.cpp
 )

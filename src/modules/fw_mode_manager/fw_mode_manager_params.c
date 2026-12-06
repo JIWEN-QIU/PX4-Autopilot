@@ -694,3 +694,341 @@ PARAM_DEFINE_FLOAT(P3A_STB, 0.5f);
  * @group Runway Takeoff
  */
 PARAM_DEFINE_FLOAT(P3A_GSPD, 2.0f);
+
+/**
+ * Enable Phase 5 landing-geometry validation and effective-target injection.
+ *
+ * When set, the navigator derives the effective loiter / tangent-exit / approach /
+ * LAND geometry from the accepted Phase 5 session record and the uploaded
+ * LOITER_TO_ALT -> LAND pair, rewrites the mission items the position setpoints
+ * are made from to the effective ones, and publishes the result on
+ * `phase5_landing_target`. While this is set the native takeoff is held at ground
+ * release until a plan has been derived and accepted, and refused with an operator
+ * alarm when it cannot be. Off means the uploaded mission is flown unchanged.
+ *
+ * @boolean
+ * @group Phase 5 Landing Geometry
+ */
+PARAM_DEFINE_INT32(P5G_EN, 0);
+
+/**
+ * Declare the landing runway rectangle.
+ *
+ * Phase 5 checks the pre-Arm capture, the handoff capture and the nominal LAND
+ * target for containment, and checks the rollout remaining beyond the LAND target.
+ * Nothing in this repository is a machine-readable runway: the Gazebo runway is
+ * visual-only geometry with no georeference. Until this is set with the parameters
+ * below, the landing geometry is refused rather than guessed, and with P5G_EN set
+ * the takeoff is held at ground release.
+ *
+ * The P5G_RWY_* values below are only read while this is set. Their zero defaults are not a
+ * runway: a group that is declared but left at values that do not describe one is refused by the
+ * same geometry checks, so a half-filled declaration cannot be flown either.
+ *
+ * @boolean
+ * @group Phase 5 Landing Geometry
+ */
+PARAM_DEFINE_INT32(P5G_RWY_DECL, 0);
+
+/**
+ * Runway rectangle centre latitude.
+ *
+ * Scaled by 1e7, exactly as MAVLink carries a latitude, so the anchor keeps
+ * centimetre resolution instead of the ~1 m a float parameter would give.
+ *
+ * @unit deg
+ * @min -900000000
+ * @max 900000000
+ * @group Phase 5 Landing Geometry
+ */
+PARAM_DEFINE_INT32(P5G_RWY_LAT, 0);
+
+/**
+ * Runway rectangle centre longitude.
+ *
+ * Scaled by 1e7, as P5G_RWY_LAT is.
+ *
+ * @unit deg
+ * @min -1800000000
+ * @max 1800000000
+ * @group Phase 5 Landing Geometry
+ */
+PARAM_DEFINE_INT32(P5G_RWY_LON, 0);
+
+/**
+ * True heading of the runway's +length direction.
+ *
+ * The direction the landing rollout runs in, which the declared approach heading is
+ * checked against within P5G_RWY_HDG tolerance.
+ *
+ * @unit deg
+ * @min 0.0
+ * @max 360.0
+ * @decimal 2
+ * @group Phase 5 Landing Geometry
+ */
+PARAM_DEFINE_FLOAT(P5G_RWY_HDG, 0.0f);
+
+/**
+ * Runway length along P5G_RWY_HDG.
+ *
+ * @unit m
+ * @min 0.0
+ * @max 10000.0
+ * @decimal 1
+ * @group Phase 5 Landing Geometry
+ */
+PARAM_DEFINE_FLOAT(P5G_RWY_LEN, 0.0f);
+
+/**
+ * Runway width across P5G_RWY_HDG.
+ *
+ * @unit m
+ * @min 0.0
+ * @max 1000.0
+ * @decimal 1
+ * @group Phase 5 Landing Geometry
+ */
+PARAM_DEFINE_FLOAT(P5G_RWY_WID, 0.0f);
+
+/**
+ * Runway width kept clear on each side of the usable rectangle.
+ *
+ * @unit m
+ * @min 0.0
+ * @max 1000.0
+ * @decimal 1
+ * @group Phase 5 Landing Geometry
+ */
+PARAM_DEFINE_FLOAT(P5G_RWY_LMAR, 0.0f);
+
+/**
+ * Runway length kept clear at each end of the usable rectangle.
+ *
+ * @unit m
+ * @min 0.0
+ * @max 10000.0
+ * @decimal 1
+ * @group Phase 5 Landing Geometry
+ */
+PARAM_DEFINE_FLOAT(P5G_RWY_LOMAR, 0.0f);
+
+/**
+ * Runway length the landing rollout needs beyond the nominal LAND target.
+ *
+ * The rollout is the ground run after touchdown, so this is what has to remain
+ * between the LAND target and the far end of the usable rectangle.
+ *
+ * @unit m
+ * @min 0.0
+ * @max 10000.0
+ * @decimal 1
+ * @group Phase 5 Landing Geometry
+ */
+PARAM_DEFINE_FLOAT(P5G_RWY_ROLL, 0.0f);
+
+/**
+ * Declare the terrain and obstacle clearance under the approach corridor.
+ *
+ * One high point is declared rather than a terrain model, because the repository
+ * holds no terrain data and inventing a profile would be fabrication. An obstacle
+ * under the corridor is simply a high point and is covered by the same number.
+ *
+ * The P5G_CLR_* values below are only read while this is set, as with P5G_RWY_DECL.
+ *
+ * @boolean
+ * @group Phase 5 Landing Geometry
+ */
+PARAM_DEFINE_INT32(P5G_CLR_DECL, 0);
+
+/**
+ * Highest terrain or obstacle under the approach corridor.
+ *
+ * @unit m
+ * @min -500.0
+ * @max 9000.0
+ * @decimal 1
+ * @group Phase 5 Landing Geometry
+ */
+PARAM_DEFINE_FLOAT(P5G_CLR_ELEV, 0.0f);
+
+/**
+ * Corridor length excluded from the clearance check, measured back from the LAND target.
+ *
+ * The ground at the landing target is at runway elevation by definition, so a
+ * corridor high point measured all the way to the target could never clear.
+ *
+ * @unit m
+ * @min 0.0
+ * @max 10000.0
+ * @decimal 1
+ * @group Phase 5 Landing Geometry
+ */
+PARAM_DEFINE_FLOAT(P5G_CLR_ZONE, 0.0f);
+
+/**
+ * Height the glide path must keep above the declared corridor high point.
+ *
+ * @unit m
+ * @min 0.0
+ * @max 1000.0
+ * @decimal 1
+ * @group Phase 5 Landing Geometry
+ */
+PARAM_DEFINE_FLOAT(P5G_CLR_REQ, 0.0f);
+
+/**
+ * Declare the scenario limits the landing geometry is checked against.
+ *
+ * The P5G_LIM_* values below are only read while this is set, as with P5G_RWY_DECL.
+ *
+ * @boolean
+ * @group Phase 5 Landing Geometry
+ */
+PARAM_DEFINE_INT32(P5G_LIM_DECL, 0);
+
+/**
+ * Minimum along-track separation between the pre-Arm capture and the handoff.
+ *
+ * Below this the nominal LAND target is a coincidence at the handoff point rather
+ * than a real projection of the pre-Arm position, and the derived target does not
+ * carry the pre-Arm geometry.
+ *
+ * @unit m
+ * @min 0.0
+ * @max 100.0
+ * @decimal 2
+ * @group Phase 5 Landing Geometry
+ */
+PARAM_DEFINE_FLOAT(P5G_LIM_SEP, 0.0f);
+
+/**
+ * Longest approach the declared scenario can host, from the tangent exit to the LAND target.
+ *
+ * @unit m
+ * @min 0.0
+ * @max 100000.0
+ * @decimal 1
+ * @group Phase 5 Landing Geometry
+ */
+PARAM_DEFINE_FLOAT(P5G_LIM_APPR, 0.0f);
+
+/**
+ * Bounded wait for a landing-abort transition to be observed, after a Phase 5 fault.
+ *
+ * When the accepted landing geometry stops being usable in flight, the navigator commands a
+ * native landing abort -- a reposition-hold before the LAND leg, a go-around on it -- and then
+ * waits for the vehicle to actually perform it. This parameter is that wait. It bounds how long
+ * a request that PX4 is not acting on is left before the bounded retry is spent and the fault is
+ * reported as unconfirmed.
+ *
+ * **0 means unresolved, and 0 is the current default.** The value has to come from measured PX4
+ * landing-abort transition latency in developmental SITL evidence, and no such measurement exists
+ * for this airframe yet, so no number is asserted here. This is not "disabled": the command is
+ * still issued exactly as it would be, and the bounded retry still happens on a rejection or a
+ * timeout. What 0 removes is the ability to certify a transition by *elapsing*. A transition that
+ * is never observed therefore stays reported as unobserved and operator-required on
+ * `phase5_landing_fault` instead of being aged into an assumed one, which is the fail-closed
+ * reading of an unmeasured bound.
+ *
+ * Set this only from a measurement: run a developmental SITL landing, fault the accepted geometry
+ * into a go-around, and record the latency from the command to the landing-abort status and the
+ * indefinite loiter. A value smaller than the real latency turns a working abort into a reported
+ * failure; a value much larger delays the report without making anything safer.
+ *
+ * @unit s
+ * @min 0.0
+ * @max 60.0
+ * @decimal 2
+ * @group Phase 5 Landing Geometry
+ */
+PARAM_DEFINE_FLOAT(P5G_ABRT_WDOG, 0.0f);
+
+/**
+ * Enable Phase 5 landing rollout arbitration.
+ *
+ * With this set, the nose wheel after touchdown is arbitrated instead of being left to whatever
+ * heading the wheel controller last cached. Fresh, valid Phase 3-style heading evidence is allowed
+ * to steer the rollout; when it is absent, stale, or rejected, the cached heading is cleared with
+ * one `wheel_steering_neutral` cycle and native PX4 rollout steering takes over. With this clear,
+ * the landing controller publishes exactly what it published before Phase 5 existed.
+ *
+ * The scope is one accepted landing session: pre-landed cycles, unarmed cycles, manual modes and
+ * a session that no longer attests the flight are all left to the native path. This parameter does
+ * not enable any landing geometry, target, throttle or longitudinal behaviour.
+ *
+ * @boolean
+ * @group Phase 5 Landing Rollout
+ */
+PARAM_DEFINE_INT32(P5R_EN, 0);
+
+/**
+ * Ground speed below which the rollout counts as stopped.
+ *
+ * The Phase 5 disarm approval requires PX4-estimated ground speed to stay below this value for
+ * `P5R_STOP_DWELL` continuously. The comparison is against the estimator's own validity: a sample
+ * the estimator marks invalid is not a slow sample, it is no sample, and it restarts the dwell.
+ *
+ * The parameter is monotone: it may only make the criterion stricter. The arbiter replaces any value
+ * above 0.3 m/s, and any value that is unset, zero, negative or non-finite, with 0.3 m/s, so the
+ * writable range below is wider than the range that has an effect. A threshold that could be raised
+ * would report motion as a stop.
+ *
+ * @unit m/s
+ * @min 0.05
+ * @max 5.0
+ * @decimal 2
+ * @group Phase 5 Landing Rollout
+ */
+PARAM_DEFINE_FLOAT(P5R_STOP_SPD, 0.3f);
+
+/**
+ * Continuous time below `P5R_STOP_SPD` before the Phase 5 rollout approves a landing disarm.
+ *
+ * Every way of losing a valid settled sample restarts this dwell rather than pausing it: a stale
+ * or invalid speed sample, a rise back above `P5R_STOP_SPD`, leaving the ground, and a session
+ * change. The approval is withheld for at least this long, and Commander's own `COM_DISARM_LAND`
+ * dwell then runs on top of it, so the vehicle is never disarmed earlier than this bound.
+ *
+ * Like `P5R_STOP_SPD` this parameter is monotone, in the other direction: it may only lengthen the
+ * verification. A value below 3 s, or above 600 s, or unset, is replaced by 3 s, so the writable
+ * range below is wider than the range that has an effect. A window that could be shortened would
+ * approve a stop on less observation than the plan requires.
+ *
+ * @unit s
+ * @min 0.0
+ * @max 600.0
+ * @decimal 2
+ * @group Phase 5 Landing Rollout
+ */
+PARAM_DEFINE_FLOAT(P5R_STOP_DWELL, 3.0f);
+
+/**
+ * PX4 locked-line rollout tracking.
+ *
+ * Tracks the effective LAND point along the handoff heading.
+ * Vision remains diagnostic only. Fresh landed flight identity is required.
+ * @boolean
+ * @group Phase 5 Landing Rollout
+ */
+PARAM_DEFINE_INT32(P5R_LINE_EN, 0);
+
+/**
+ * Speed-scaled ground line-guidance lookahead time.
+ * @unit s
+ * @min 1
+ * @max 10
+ * @decimal 1
+ * @group Phase 5 Landing Rollout
+ */
+PARAM_DEFINE_FLOAT(P5R_LINE_T, 3.0f);
+
+/**
+ * Maximum heading correction relative to the locked rollout line.
+ * @unit deg
+ * @min 1
+ * @max 15
+ * @decimal 1
+ * @group Phase 5 Landing Rollout
+ */
+PARAM_DEFINE_FLOAT(P5R_LINE_ANG, 10.0f);
